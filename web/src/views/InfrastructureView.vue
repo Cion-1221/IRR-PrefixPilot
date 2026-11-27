@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
 import { computed, onMounted, ref } from 'vue'
-import { Plus, RefreshCw, ScanSearch, Shield, Trash2, Wifi } from 'lucide-vue-next'
+import { Plus, RefreshCw, Save, ScanSearch, Trash2, Wifi } from 'lucide-vue-next'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
@@ -19,6 +19,8 @@ const routingInstances = ref<any[]>([])
 const communities = ref<any[]>([])
 const profiles = ref<any[]>([])
 const busyRouterId = ref<number | null>(null)
+const globalDefaultSourceIP = ref('')
+const savingGlobalSourceIP = ref(false)
 
 function parseJSONArray(raw: string): any[] {
   try {
@@ -39,6 +41,7 @@ const routerForm = ref({
   vendor: 'junos',
   host: '',
   netconf_port: 830,
+  source_ip: '',
   username: 'irr-bot',
   auth_type: 'ssh_key',
   credential: '',
@@ -136,18 +139,37 @@ function formatRouterScope(routerIDsJSON: string): string {
 }
 
 async function loadAll() {
-  const [r, ls, vr, c, p] = await Promise.all([
+  const [r, ls, vr, c, p, st] = await Promise.all([
     apiRequest<any[]>('/routers'),
     apiRequest<any[]>('/logical-systems'),
     apiRequest<any[]>('/routing-instances'),
     apiRequest<any[]>('/communities'),
     apiRequest<any[]>('/product-profiles'),
+    apiRequest<{ settings: any[] }>('/settings'),
   ])
   routers.value = r || []
   logicalSystems.value = ls || []
   routingInstances.value = vr || []
   communities.value = c || []
   profiles.value = p || []
+  const srcSetting = (st?.settings || []).find((x: any) => x.setting_key === 'router_default_source_ip')
+  globalDefaultSourceIP.value = srcSetting?.setting_value || ''
+}
+
+async function saveGlobalSourceIP() {
+  savingGlobalSourceIP.value = true
+  try {
+    await apiRequest('/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ router_default_source_ip: globalDefaultSourceIP.value.trim() }),
+    })
+    notify('Global outbound Loopback / Source IP saved.', 'success')
+    await loadAll()
+  } catch (err: any) {
+    notify(err.message, 'error')
+  } finally {
+    savingGlobalSourceIP.value = false
+  }
 }
 
 // --- Routers ---
@@ -160,6 +182,7 @@ function openNewRouter() {
     vendor: 'junos',
     host: '',
     netconf_port: 830,
+    source_ip: '',
     username: 'irr-bot',
     auth_type: 'ssh_key',
     credential: '',
@@ -181,6 +204,7 @@ function openEditRouter(r: any) {
     vendor: r.vendor,
     host: r.host,
     netconf_port: r.netconf_port,
+    source_ip: r.source_ip || '',
     username: r.username,
     auth_type: r.auth_type,
     credential: '',
@@ -201,6 +225,7 @@ async function saveRouter() {
     vendor: routerForm.value.vendor,
     host: routerForm.value.host,
     netconf_port: Number(routerForm.value.netconf_port),
+    source_ip: routerForm.value.source_ip.trim(),
     username: routerForm.value.username,
     auth_type: routerForm.value.auth_type,
     credential: routerForm.value.credential,
@@ -534,12 +559,32 @@ onMounted(loadAll)
 
     <!-- TAB 1: ROUTERS -->
     <div v-if="activeTab === 'routers'" class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px">
-        <strong>Managed Border Routers</strong>
-        <button v-if="isAdmin" class="btn btn-primary btn-sm" @click="openNewRouter">
-          <Plus :size="14" />
-          <span>Add Border Router</span>
-        </button>
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 12px">
+        <div>
+          <strong>Managed Border Routers</strong>
+          <div style="font-size: 12px; color: var(--text-muted)">
+            Configure target routers and optional server Loopback / Source IP whitelisted by router <code>lo0</code> firewall filters
+          </div>
+        </div>
+        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+          <template v-if="isAdmin">
+            <span style="font-size: 12px; color: var(--text-muted)">Default Source / Loopback IP:</span>
+            <input
+              v-model="globalDefaultSourceIP"
+              class="input mono"
+              style="width: 210px; padding: 5px 9px; font-size: 12.5px"
+              placeholder="Auto (or e.g. 10.255.255.10)"
+            />
+            <button class="btn btn-sm" :disabled="savingGlobalSourceIP" @click="saveGlobalSourceIP">
+              <Save :size="13" />
+              <span>{{ savingGlobalSourceIP ? 'Saving...' : 'Save Source IP' }}</span>
+            </button>
+          </template>
+          <button v-if="isAdmin" class="btn btn-primary btn-sm" @click="openNewRouter">
+            <Plus :size="14" />
+            <span>Add Border Router</span>
+          </button>
+        </div>
       </div>
 
       <table class="data-table">
@@ -569,7 +614,14 @@ onMounted(loadAll)
             </td>
             <td><span class="badge badge-info">{{ r.site_code || 'GLOBAL' }}</span></td>
             <td>{{ r.ipt_summary || '-' }}</td>
-            <td class="mono">{{ r.username }}@{{ r.host }}:{{ r.netconf_port }}</td>
+            <td class="mono">
+              <div>{{ r.username }}@{{ r.host }}:{{ r.netconf_port }}</div>
+              <div style="font-size: 11.5px; color: var(--text-muted)">
+                <template v-if="r.source_ip">Src IP: {{ r.source_ip }}</template>
+                <template v-else-if="globalDefaultSourceIP">Src IP: {{ globalDefaultSourceIP }} (Global)</template>
+                <template v-else>Src IP: Auto (OS Route)</template>
+              </div>
+            </td>
             <td style="font-size: 12px">
               <div><strong>LSYS:</strong> {{ parseJSONArray(r.available_lsys_json).join(', ') || 'Global / Dictionary' }}</div>
               <div><strong>VR:</strong> {{ parseJSONArray(r.available_vrs_json).join(', ') || 'Main / Dictionary' }}</div>
@@ -880,6 +932,14 @@ onMounted(loadAll)
               <div class="form-field">
                 <label>SSH NETCONF Port</label>
                 <input v-model.number="routerForm.netconf_port" type="number" class="input mono" />
+              </div>
+              <div class="form-field">
+                <label>Outbound Source / Loopback IP (Optional Override)</label>
+                <input
+                  v-model="routerForm.source_ip"
+                  class="input mono"
+                  :placeholder="globalDefaultSourceIP ? `Inherit global (${globalDefaultSourceIP})` : 'Blank = OS routing default, or e.g. 10.255.255.10'"
+                />
               </div>
               <div class="form-field">
                 <label>Restricted Username *</label>

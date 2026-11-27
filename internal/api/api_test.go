@@ -29,14 +29,17 @@ func (fakeIRRRunner) Run(_ context.Context, _ string, args ...string) ([]byte, [
 }
 
 type fakeRouterDriver struct {
-	lists []routerdriver.CollectedPrefixList
+	lists        []routerdriver.CollectedPrefixList
+	lastSourceIP string
 }
 
 func (f *fakeRouterDriver) Vendor() string { return "junos" }
-func (f *fakeRouterDriver) TestConnection(_ context.Context, _ routerdriver.ConnectionSpec) (string, error) {
-	return "Connected MX10003", nil
+func (f *fakeRouterDriver) TestConnection(_ context.Context, spec routerdriver.ConnectionSpec) (string, error) {
+	f.lastSourceIP = spec.EffectiveSourceIP
+	return "Connected MX10003 from " + spec.EffectiveSourceIP, nil
 }
-func (f *fakeRouterDriver) DiscoverMetadata(_ context.Context, _ routerdriver.ConnectionSpec) (*routerdriver.DiscoveredMetadata, error) {
+func (f *fakeRouterDriver) DiscoverMetadata(_ context.Context, spec routerdriver.ConnectionSpec) (*routerdriver.DiscoveredMetadata, error) {
+	f.lastSourceIP = spec.EffectiveSourceIP
 	return &routerdriver.DiscoveredMetadata{
 		LogicalSystems:   []string{"ASLINE"},
 		RoutingInstances: []string{"AS18013-DIA"},
@@ -45,10 +48,12 @@ func (f *fakeRouterDriver) DiscoverMetadata(_ context.Context, _ routerdriver.Co
 		},
 	}, nil
 }
-func (f *fakeRouterDriver) CollectPrefixLists(_ context.Context, _ routerdriver.ConnectionSpec) ([]routerdriver.CollectedPrefixList, error) {
+func (f *fakeRouterDriver) CollectPrefixLists(_ context.Context, spec routerdriver.ConnectionSpec) ([]routerdriver.CollectedPrefixList, error) {
+	f.lastSourceIP = spec.EffectiveSourceIP
 	return f.lists, nil
 }
-func (f *fakeRouterDriver) PushPrefixListBatch(_ context.Context, _ routerdriver.ConnectionSpec, items []routerdriver.PrefixListUpdateItem, _ int, _ string) (*routerdriver.PushReceipt, error) {
+func (f *fakeRouterDriver) PushPrefixListBatch(_ context.Context, spec routerdriver.ConnectionSpec, items []routerdriver.PrefixListUpdateItem, _ int, _ string) (*routerdriver.PushReceipt, error) {
+	f.lastSourceIP = spec.EffectiveSourceIP
 	return &routerdriver.PushReceipt{BatchesCommitted: 1, TotalLinesPushed: len(items), DurationMs: 42, CommitLog: "OK"}, nil
 }
 
@@ -120,19 +125,25 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 	}
 	_ = json.Unmarshal(loginResp.Body.Bytes(), &loginData)
 
-	// 2. Create Router
+	// 2. Create Router with explicit Loopback Source IP (10.255.255.10/32 -> normalized to 10.255.255.10)
 	rtrResp := doReq(http.MethodPost, "/api/v1/routers", loginData.Token, map[string]any{
 		"name":           "HKG4.1DHD1.D1.R10.MX10K3",
 		"site_code":      "HKG4",
 		"ipt_summary":    "NTT / PCCWG / CMI / CTGNET",
 		"host":           "10.255.0.10",
+		"source_ip":      "10.255.255.10/32",
 		"username":       "irr-bot",
 		"auth_type":      "password",
 		"credential":     "secret-pass",
 		"available_lsys": []string{"ASLINE"},
 	})
-	if rtrResp.Code != http.StatusCreated {
+	if rtrResp.Code != http.StatusCreated || !bytes.Contains(rtrResp.Body.Bytes(), []byte(`"source_ip":"10.255.255.10"`)) {
 		t.Fatalf("create router failed (%d): %s", rtrResp.Code, rtrResp.Body.String())
+	}
+	testConnResp := doReq(http.MethodPost, "/api/v1/routers/1/test-netconf", loginData.Token, nil)
+	if testConnResp.Code != http.StatusOK || fakeDrv.lastSourceIP != "10.255.255.10" {
+		t.Fatalf("expected router test-netconf to use source_ip 10.255.255.10, got (%d) src=%q body=%s",
+			testConnResp.Code, fakeDrv.lastSourceIP, testConnResp.Body.String())
 	}
 
 	// 2b. Define custom Logical-System, Routing-Instance, and BGP Community via Web APIs
@@ -164,18 +175,20 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 		t.Fatalf("create community failed (%d): %s", commResp.Code, commResp.Body.String())
 	}
 
-	// 3. Create Customer & Refresh IRR
+	// 3. Create Customer with dedicated IPv4 ASN (136038) + IPv6 ASN (136039) and shared AS-SET entered in both fields
 	custResp := doReq(http.MethodPost, "/api/v1/customers", loginData.Token, map[string]any{
 		"customer_code": "ALLCLOUD",
 		"customer_name": "AllCloud Tech Ltd.",
 		"asn":           136038,
+		"asn_v6":        136039,
 		"as_set_v4":     "AS-ALLCLOUD",
+		"as_set_v6":     "AS-ALLCLOUD",
 	})
 	if custResp.Code != http.StatusCreated {
 		t.Fatalf("create customer failed (%d): %s", custResp.Code, custResp.Body.String())
 	}
 
-	// 4. Create Dual-Stack Peers (IPv4 + IPv6) sharing unified AS-ALLCLOUD with RefreshIRRFirst + manual_approve mode
+	// 4. Create Dual-Stack Peers (IPv4 + IPv6) with RefreshIRRFirst + manual_approve mode
 	peerResp := doReq(http.MethodPost, "/api/v1/peers", loginData.Token, map[string]any{
 		"customer_id":       1,
 		"router_ids":        []uint64{1},
@@ -194,8 +207,8 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 	if peerResp.Code != http.StatusCreated {
 		t.Fatalf("create peer failed (%d): %s", peerResp.Code, peerResp.Body.String())
 	}
-	if !bytes.Contains(peerResp.Body.Bytes(), []byte("PL-C-LS-ASLINE-ALLCLOUD-AS136038-V6")) {
-		t.Fatalf("expected dual-stack IPv6 peer PL-C-LS-ASLINE-ALLCLOUD-AS136038-V6 in response: %s", peerResp.Body.String())
+	if !bytes.Contains(peerResp.Body.Bytes(), []byte("PL-C-LS-ASLINE-ALLCLOUD-AS136039-V6")) {
+		t.Fatalf("expected dual-stack IPv6 peer PL-C-LS-ASLINE-ALLCLOUD-AS136039-V6 using asn_v6 in response: %s", peerResp.Body.String())
 	}
 
 	// Verify customer list returns both IPv4 (af=4) and IPv6 (af=6) snapshots populated from unified AS-ALLCLOUD

@@ -514,7 +514,7 @@ func (r *Repository) enrichPeers(ctx context.Context, peers []model.Peer) ([]mod
 		if c, ok := custMap[peers[i].CustomerID]; ok {
 			peers[i].CustomerCode = c.CustomerCode
 			peers[i].CustomerName = c.CustomerName
-			peers[i].CustomerASN = c.ASN
+			peers[i].CustomerASN = c.EffectiveASN(peers[i].AddressFamily)
 		}
 		if rt, ok := rtrMap[peers[i].RouterID]; ok {
 			peers[i].RouterName = rt.Name

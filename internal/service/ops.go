@@ -30,7 +30,7 @@ func (s *Service) TestRouterNetconf(ctx context.Context, routerID uint64) (strin
 	if err != nil {
 		return "", err
 	}
-	spec, err := s.buildConnSpec(rtr)
+	spec, err := s.buildConnSpec(ctx, rtr)
 	if err != nil {
 		return "", err
 	}
@@ -62,7 +62,7 @@ func (s *Service) SyncRouterMetadata(ctx context.Context, routerID uint64) (*Syn
 	if err != nil {
 		return nil, err
 	}
-	spec, err := s.buildConnSpec(rtr)
+	spec, err := s.buildConnSpec(ctx, rtr)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +364,7 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 		prefixes = iputil.SplitCanonicalLines(string(snap.CanonicalPrefixesText))
 	}
 
-	naming := template.SuggestNames(cust.CustomerCode, cust.ASN, ls, vr, af)
+	naming := template.SuggestNames(cust.CustomerCode, cust.EffectiveASN(af), ls, vr, af)
 	recLimit := template.RecommendedPrefixLimit(len(prefixes))
 	limit := req.BGPPrefixLimit
 	if limit <= 0 {
@@ -745,7 +745,7 @@ func (s *Service) deploySinglePeerPrefixes(
 	if err != nil {
 		return nil, err
 	}
-	spec, err := s.buildConnSpec(rtr)
+	spec, err := s.buildConnSpec(ctx, rtr)
 	if err != nil {
 		return nil, err
 	}

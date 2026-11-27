@@ -210,6 +210,14 @@ onMounted(() => {
             <input v-model="settingsMap.router_max_lines_per_commit" type="number" class="input mono" />
           </div>
           <div class="form-field">
+            <label>Default Router NETCONF Source / Loopback IP</label>
+            <input
+              v-model="settingsMap.router_default_source_ip"
+              class="input mono"
+              placeholder="Blank = OS routing default (or e.g. 10.255.255.10)"
+            />
+          </div>
+          <div class="form-field">
             <label>Daily Log Retention Days (`.log.YYYY-MM-DD`)</label>
             <input v-model="settingsMap.log_retention_days" type="number" class="input mono" />
           </div>

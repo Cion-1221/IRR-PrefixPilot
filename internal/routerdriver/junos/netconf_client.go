@@ -34,8 +34,9 @@ type NetconfSession struct {
 	msgID       atomic.Uint64
 }
 
-// DialNetconf establishes an SSH connection to host:port and starts the "netconf" subsystem.
-func DialNetconf(ctx context.Context, host string, port int, username, authType, secret string, timeout time.Duration) (*NetconfSession, error) {
+// DialNetconf establishes an SSH connection to host:port (optionally bound to local sourceIP, e.g. Loopback IP)
+// and starts the "netconf" subsystem.
+func DialNetconf(ctx context.Context, host string, port int, sourceIP, username, authType, secret string, timeout time.Duration) (*NetconfSession, error) {
 	if port <= 0 {
 		port = 830
 	}
@@ -72,8 +73,20 @@ func DialNetconf(ctx context.Context, host string, port int, username, authType,
 
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	dialer := net.Dialer{Timeout: timeout}
+	trimmedSrc := strings.TrimSpace(sourceIP)
+	if trimmedSrc != "" {
+		ip := net.ParseIP(trimmedSrc)
+		if ip == nil {
+			return nil, fmt.Errorf("invalid local source IP %q", trimmedSrc)
+		}
+		dialer.LocalAddr = &net.TCPAddr{IP: ip, Port: 0}
+	}
+
 	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
+		if trimmedSrc != "" {
+			return nil, fmt.Errorf("tcp dial %s (from source IP %s): %w", addr, trimmedSrc, err)
+		}
 		return nil, fmt.Errorf("tcp dial %s: %w", addr, err)
 	}
 

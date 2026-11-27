@@ -118,14 +118,21 @@ func (s *Service) getDriver(vendor string) (routerdriver.Driver, error) {
 	return drv, nil
 }
 
-func (s *Service) buildConnSpec(rtr *model.Router) (routerdriver.ConnectionSpec, error) {
+func (s *Service) buildConnSpec(ctx context.Context, rtr *model.Router) (routerdriver.ConnectionSpec, error) {
 	sec, err := s.cipher.Decrypt(string(rtr.EncryptedCredential))
 	if err != nil {
 		return routerdriver.ConnectionSpec{}, err
 	}
+	srcIP := strings.TrimSpace(rtr.SourceIP)
+	if srcIP == "" {
+		if settings, sErr := s.repo.GetSettingsMap(ctx); sErr == nil {
+			srcIP = strings.TrimSpace(settings["router_default_source_ip"])
+		}
+	}
 	return routerdriver.ConnectionSpec{
 		Router:              *rtr,
 		DecryptedCredential: sec,
+		EffectiveSourceIP:   srcIP,
 	}, nil
 }
 
@@ -382,7 +389,7 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, 
 		if drvErr != nil {
 			continue
 		}
-		spec, specErr := s.buildConnSpec(&rtr)
+		spec, specErr := s.buildConnSpec(ctx, &rtr)
 		if specErr != nil {
 			for _, item := range batch {
 				_ = s.repo.UpdatePeerSyncStatus(ctx, item.peer.ID, model.SyncStatusError)
@@ -505,7 +512,7 @@ func (s *Service) CollectRouterPrefixLists(ctx context.Context, routerID uint64,
 	if err != nil {
 		return 0, err
 	}
-	spec, err := s.buildConnSpec(rtr)
+	spec, err := s.buildConnSpec(ctx, rtr)
 	if err != nil {
 		return 0, err
 	}
@@ -644,7 +651,7 @@ func (s *Service) ApproveAndPushTasks(ctx context.Context, taskIDs []uint64, ope
 			}
 			continue
 		}
-		spec, err := s.buildConnSpec(rtr)
+		spec, err := s.buildConnSpec(ctx, rtr)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err

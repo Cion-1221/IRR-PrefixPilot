@@ -66,4 +66,18 @@ func TestRenderLSAndVRConfigs(t *testing.T) {
 	if !strings.Contains(vrOut, "set routing-instances AS18013-DIA protocols bgp group ALLCLOUD-AS136038 neighbor 10.1.10.199") {
 		t.Fatalf("VR config missing routing-instances BGP group:\n%s", vrOut)
 	}
+
+	// Test dedicated IPv6 ASN (ASNV6 = 65006 != ASN = 65004)
+	dualASNCust := model.Customer{CustomerCode: "DUALNET", ASN: 65004, ASNV6: 65006}
+	v6Out := RenderJunosPeerConfig(RenderInput{
+		Customer:      dualASNCust,
+		LogicalSystem: "ASLINE",
+		AddressFamily: 6,
+		NeighborIP:    "2001:db8:ffff::2",
+		Prefixes:      []string{"2001:db8:100::/48"},
+	})
+	if !strings.Contains(v6Out, "prefix-list PL-C-LS-ASLINE-DUALNET-AS65006-V6 2001:db8:100::/48") ||
+		!strings.Contains(v6Out, "protocols bgp group DUALNET-AS65006-V6 peer-as 65006") {
+		t.Fatalf("IPv6 config failed to apply dedicated ASNV6 (65006):\n%s", v6Out)
+	}
 }

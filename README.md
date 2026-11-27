@@ -29,8 +29,8 @@ Pre-compiled **backend server binaries** (`irr-prefixpilot-linux-amd64` / `arm64
 
 ## 1. Core Capabilities
 
-* **Pure IRR Driven (`bgpq4` Dual-Stack IPv4 + IPv6)**: Supports unified single-`AS-SET` customers (automatically running both `bgpq4 -4` and `bgpq4 -6` against the customer's `AS-SET`, optional IPv6 override `AS-SET`, or `AS<ASN>` fallback), `-A` subnet aggregation, static extra prefixes, and **empty-list**, **per-customer ceiling (`1K–15K+`)**, and **sudden drop-ratio (`drop_guard_pct`)** safety guardrails.
-* **Web-Defined Dictionaries**: Dynamically define Border Routers, custom `logical-systems`, custom `routing-instances`, BGP Communities, and IPT Product Profiles in the Web UI (or import them in 1 click from live routers via read-only NETCONF `Scan Dict`).
+* **Pure IRR Driven (`bgpq4` Dual-Stack IPv4 + IPv6)**: Supports every customer IRR topology—single ASN covering `v4+v6` or separate `IPv4 ASN` + `IPv6 ASN`, separate `IPv4 AS-SET` / `IPv6 AS-SET` or identical shared `AS-SET` (plus automatic fallback to `AS<IPv4 ASN>` / `AS<IPv6 ASN>` when blank)—along with `-A` subnet aggregation, static extra prefixes, and **empty-list**, **per-customer ceiling (`1K–15K+`)**, and **sudden drop-ratio (`drop_guard_pct`)** safety guardrails.
+* **Web-Defined Dictionaries & Loopback Source IP Binding**: Dynamically define Border Routers, custom `logical-systems`, custom `routing-instances`, BGP Communities, and IPT Product Profiles in the Web UI (or import them in 1 click via NETCONF `Scan Dict`), and bind outbound SSH NETCONF connections to a specific **Server Loopback / Source IP** (globally or per-router) to match router `lo0` firewall whitelists.
 * **4-Step BGP Peer Turn-Up Wizard & Config Vault**: Single-stack (`inet` / `inet6`) or **1-click Dual-Stack (`IPv4 + IPv6`)** Peer provisioning across single or multi-homed routers; point-and-click assembly of hardened Junos `set` configurations (eliminating `0.0.0.0/0` / `::/0` placeholders, enforcing RTBH `next-hop discard`, fixing `then next term` policy fallthrough, and archiving each Peer's full BGP config permanently).
 * **Three Sync Modes & Dual-Track Oxidized History**: Per-Peer `observe_only`, `manual_approve`, and `auto_apply` modes; independent rolling revision history (`N` versions) for both `bgpq4` snapshots and live router `prefix-list` states; virtualized 10K-line **Monaco DiffEditor** with **Light / Dark / Auto** themes and 1-click NETCONF rollback.
 * **Zero-Impact Junos NETCONF Push**: Kernel-restricted login class + `<lock-configuration/>` exclusive lock + `replace:` stanza update + rollback diff scope assertion + `commit check` + batched `commit synchronize`.
@@ -379,14 +379,15 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
      - **Password**: `Admin@2026`
    - Click the **Key icon** in the top navigation bar immediately to update the `admin` password, and optionally create `operator` / `viewer` accounts under **System & Logs → RBAC Users**.
 
-2. **Register Routers & Populate Dictionaries (`Routers & Communities`)**
-   - Go to **Routers & Communities → Routers → Add Border Router**, enter the router management IP, port `830`, username `irr-bot`, and paste the private key from `./irr_bot_ed25519` (encrypted in DB via AES-256-GCM; shred the temporary local key afterward: `shred -u ./irr_bot_ed25519*`).
-   - Click **Test** to verify SSH NETCONF connectivity.
+2. **Register Routers, Set Loopback Source IP & Populate Dictionaries (`Routers & Communities`)**
+   - If your routers' `lo0` firewall filters only permit connections from a specific server Loopback or Management IP, set **Default Source / Loopback IP** at the top of **Routers & Communities → Routers** (or override **Outbound Source / Loopback IP** per individual router).
+   - Go to **Add Border Router**, enter the router management IP, port `830`, username `irr-bot`, and paste the private key from `./irr_bot_ed25519` (encrypted in DB via AES-256-GCM; shred the temporary local key afterward: `shred -u ./irr_bot_ed25519*`).
+   - Click **Test** to verify SSH NETCONF connectivity (confirming the active Source IP).
    - Click **Scan Dict** to automatically import existing `logical-systems`, `routing-instances`, and `policy-options community` entries from the router—or define your custom names manually under the **Logical-Systems**, **Routing-Instances**, **BGP Communities**, and **Product Profiles** tabs.
    - Click **Collect** to snapshot all live `prefix-list` configurations currently on the router.
 
 3. **Onboard Customers (`Customers & IRR`)**
-   - Add each downstream customer (`Customer Code`, `ASN`, unified `Primary AS-SET` for IPv4+IPv6 or optional separate `IPv6 AS-SET Override`, and `Max Prefixes` ceilings), then click **Query v4+v6** to populate both IPv4 and IPv6 IRR snapshots concurrently.
+   - Add each downstream customer: specify **IPv4 / Primary ASN** (plus optional separate **IPv6 ASN** if different), **IPv4 AS-SET** and **IPv6 AS-SET** (enter the same `AS-SET` in both if shared, separate `AS-SET`s, or leave blank to query `AS<ASN>` directly), and `Max Prefixes` ceilings, then click **Query v4+v6** to populate both IPv4 and IPv6 IRR snapshots concurrently.
 
 4. **Provision Peers & Execute Phased Cutover (`Peers & Config Vault`)**
    - Launch **New Customer Peer Wizard**: select target Router(s), choose **IPv4 Only**, **IPv6 Only**, or **Dual-Stack (`IPv4 + IPv6`)**, pick `Logical-System` & `Routing-Instance` from the dropdowns, check desired inbound BGP Communities, preview/copy the hardened Junos turn-up `set` commands, and save.

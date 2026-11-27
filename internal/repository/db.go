@@ -97,6 +97,7 @@ func DefaultSettingsMap() []model.SystemSetting {
 		{SettingKey: "irr_keep_revisions", SettingValue: "30", Description: "Number of historical bgpq4 revisions retained per customer and address family", UpdatedAt: now},
 		{SettingKey: "router_keep_revisions", SettingValue: "30", Description: "Number of historical router prefix-list revisions retained per peer", UpdatedAt: now},
 		{SettingKey: "router_max_lines_per_commit", SettingValue: "20000", Description: "Maximum changed prefix lines per single NETCONF commit batch on a router", UpdatedAt: now},
+		{SettingKey: "router_default_source_ip", SettingValue: "", Description: "Default local outbound source IP (e.g. Loopback IP) bound when connecting to routers via SSH NETCONF", UpdatedAt: now},
 		{SettingKey: "log_retention_days", SettingValue: "30", Description: "Retention days for rotated .log.YYYY-MM-DD(.gz) archive files", UpdatedAt: now},
 		{SettingKey: "log_compress_enabled", SettingValue: "true", Description: "Automatically Gzip compress rotated daily log files into .log.YYYY-MM-DD.gz", UpdatedAt: now},
 		{SettingKey: "webhook_notify_url", SettingValue: "", Description: "Webhook URL for pending manual approval tickets and sync anomaly alerts", UpdatedAt: now},

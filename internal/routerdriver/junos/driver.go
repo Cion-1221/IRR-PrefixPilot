@@ -33,27 +33,32 @@ func (d *Driver) Vendor() string {
 
 // TestConnection verifies SSH NETCONF connectivity and fetches basic device software info.
 func (d *Driver) TestConnection(ctx context.Context, spec routerdriver.ConnectionSpec) (string, error) {
-	sess, err := DialNetconf(ctx, spec.Router.Host, spec.Router.NetconfPort, spec.Router.Username,
+	sess, err := DialNetconf(ctx, spec.Router.Host, spec.Router.NetconfPort, spec.EffectiveSourceIP, spec.Router.Username,
 		spec.Router.AuthType, spec.DecryptedCredential, 20*time.Second)
 	if err != nil {
 		return "", err
 	}
 	defer sess.Close()
 
+	srcSuffix := ""
+	if strings.TrimSpace(spec.EffectiveSourceIP) != "" {
+		srcSuffix = " | Source IP: " + strings.TrimSpace(spec.EffectiveSourceIP)
+	}
+
 	reply, err := sess.ExecRPC(ctx, `<get-software-information/>`)
 	if err != nil {
-		return "NETCONF connected (software-information restricted by login class)", nil
+		return "NETCONF connected (software-information restricted by login class)" + srcSuffix, nil
 	}
 	hostName := strings.TrimSpace(extractXMLTagText(reply, "host-name"))
 	modelName := strings.TrimSpace(extractXMLTagText(reply, "product-model"))
 	junosVer := strings.TrimSpace(extractXMLTagText(reply, "junos-version"))
-	return fmt.Sprintf("Connected via NETCONF | Host: %s | Model: %s | Junos: %s",
-		nonEmptyStr(hostName, spec.Router.Name), nonEmptyStr(modelName, "Junos"), nonEmptyStr(junosVer, "OK")), nil
+	return fmt.Sprintf("Connected via NETCONF | Host: %s | Model: %s | Junos: %s%s",
+		nonEmptyStr(hostName, spec.Router.Name), nonEmptyStr(modelName, "Junos"), nonEmptyStr(junosVer, "OK"), srcSuffix), nil
 }
 
 // DiscoverMetadata scans existing logical-systems, routing-instances, and policy-options communities in read-only mode.
 func (d *Driver) DiscoverMetadata(ctx context.Context, spec routerdriver.ConnectionSpec) (*routerdriver.DiscoveredMetadata, error) {
-	sess, err := DialNetconf(ctx, spec.Router.Host, spec.Router.NetconfPort, spec.Router.Username,
+	sess, err := DialNetconf(ctx, spec.Router.Host, spec.Router.NetconfPort, spec.EffectiveSourceIP, spec.Router.Username,
 		spec.Router.AuthType, spec.DecryptedCredential, 45*time.Second)
 	if err != nil {
 		return nil, err
@@ -77,7 +82,7 @@ func (d *Driver) DiscoverMetadata(ctx context.Context, spec routerdriver.Connect
 // CollectPrefixLists uses a targeted NETCONF JSON subtree filter to fetch all global and logical-systems prefix-lists
 // without pulling multi-megabyte full router configs or stressing RPD.
 func (d *Driver) CollectPrefixLists(ctx context.Context, spec routerdriver.ConnectionSpec) ([]routerdriver.CollectedPrefixList, error) {
-	sess, err := DialNetconf(ctx, spec.Router.Host, spec.Router.NetconfPort, spec.Router.Username,
+	sess, err := DialNetconf(ctx, spec.Router.Host, spec.Router.NetconfPort, spec.EffectiveSourceIP, spec.Router.Username,
 		spec.Router.AuthType, spec.DecryptedCredential, 60*time.Second)
 	if err != nil {
 		return nil, err
@@ -152,7 +157,7 @@ func (d *Driver) pushSingleChunk(
 	chunk []routerdriver.PrefixListUpdateItem,
 	commitComment string,
 ) (string, int, error) {
-	sess, err := DialNetconf(ctx, spec.Router.Host, spec.Router.NetconfPort, spec.Router.Username,
+	sess, err := DialNetconf(ctx, spec.Router.Host, spec.Router.NetconfPort, spec.EffectiveSourceIP, spec.Router.Username,
 		spec.Router.AuthType, spec.DecryptedCredential, 30*time.Second)
 	if err != nil {
 		return "", 0, err

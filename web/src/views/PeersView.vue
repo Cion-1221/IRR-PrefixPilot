@@ -580,7 +580,12 @@ onMounted(loadAll)
               <label>Select Downstream Customer *</label>
               <select v-model.number="form.customer_id" class="select">
                 <option v-for="c in customers" :key="c.id" :value="c.id">
-                  {{ c.customer_code }} — {{ c.customer_name }} (AS{{ c.asn }} · {{ c.as_set_v4 || `AS${c.asn}` }})
+                  {{ c.customer_code }} — {{ c.customer_name }} ({{
+                    c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`
+                  }}
+                  · {{ c.as_set_v4 || `AS${c.asn}` }}{{
+                    c.as_set_v6 && c.as_set_v6 !== c.as_set_v4 ? ` / ${c.as_set_v6}` : ''
+                  }})
                 </option>
               </select>
             </div>

@@ -72,4 +72,30 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 	if resHuge.Status != model.FetchStatusExceedLimitBlocked || !resHuge.BlockedOverwrite {
 		t.Fatalf("expected exceed_limit_blocked, got %+v", resHuge)
 	}
+
+	// 5. ResolveQueryTarget matrix: single ASN (v4+v6), separate v4/v6 ASNs, shared AS-SET, and separate AS-SETs
+	singleASNCust := &model.Customer{ASN: 136038}
+	if got4, got6 := ResolveQueryTarget(singleASNCust, 4), ResolveQueryTarget(singleASNCust, 6); got4 != "AS136038" || got6 != "AS136038" {
+		t.Fatalf("expected AS136038 for both v4 and v6 on single ASN, got %s / %s", got4, got6)
+	}
+
+	dualASNCust := &model.Customer{ASN: 65004, ASNV6: 65006}
+	if got4, got6 := ResolveQueryTarget(dualASNCust, 4), ResolveQueryTarget(dualASNCust, 6); got4 != "AS65004" || got6 != "AS65006" {
+		t.Fatalf("expected AS65004 / AS65006 on dual ASN without AS-SET, got %s / %s", got4, got6)
+	}
+
+	dualASNMixedCust := &model.Customer{ASN: 65004, ASNV6: 65006, AsSetV4: "AS-CUST-V4"}
+	if got4, got6 := ResolveQueryTarget(dualASNMixedCust, 4), ResolveQueryTarget(dualASNMixedCust, 6); got4 != "AS-CUST-V4" || got6 != "AS65006" {
+		t.Fatalf("expected AS-CUST-V4 / AS65006 when dual-ASN leaves AsSetV6 blank, got %s / %s", got4, got6)
+	}
+
+	sharedAsSetCust := &model.Customer{ASN: 136038, AsSetV4: "AS-SHARED", AsSetV6: "AS-SHARED"}
+	if got4, got6 := ResolveQueryTarget(sharedAsSetCust, 4), ResolveQueryTarget(sharedAsSetCust, 6); got4 != "AS-SHARED" || got6 != "AS-SHARED" {
+		t.Fatalf("expected AS-SHARED for both v4 and v6 when identical AS-SET is entered, got %s / %s", got4, got6)
+	}
+
+	separateAsSetCust := &model.Customer{ASN: 65004, ASNV6: 65006, AsSetV4: "AS-ONLY-V4", AsSetV6: "AS-ONLY-V6"}
+	if got4, got6 := ResolveQueryTarget(separateAsSetCust, 4), ResolveQueryTarget(separateAsSetCust, 6); got4 != "AS-ONLY-V4" || got6 != "AS-ONLY-V6" {
+		t.Fatalf("expected AS-ONLY-V4 / AS-ONLY-V6 for separate AS-SETs, got %s / %s", got4, got6)
+	}
 }

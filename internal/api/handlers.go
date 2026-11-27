@@ -4,8 +4,10 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -439,6 +441,15 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 		}
 	}
 
+	if rawSrc, hasSrc := updates["router_default_source_ip"]; hasSrc {
+		normSrc, srcErr := normalizeSourceIP(rawSrc)
+		if srcErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": srcErr.Error()})
+			return
+		}
+		updates["router_default_source_ip"] = normSrc
+	}
+
 	if err := s.svc.Repo().UpdateSettings(ctx, updates); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -494,6 +505,7 @@ type routerUpsertReq struct {
 	Vendor           string   `json:"vendor"`
 	Host             string   `json:"host"`
 	NetconfPort      int      `json:"netconf_port"`
+	SourceIP         *string  `json:"source_ip"`
 	Username         string   `json:"username"`
 	AuthType         string   `json:"auth_type"`
 	Credential       string   `json:"credential"` // Write-only plaintext SSH private key or password
@@ -502,6 +514,20 @@ type routerUpsertReq struct {
 	CommitSync       *bool    `json:"commit_sync"`
 	CommitTimeoutSec int      `json:"commit_timeout_sec"`
 	Enabled          *bool    `json:"enabled"`
+}
+
+func normalizeSourceIP(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Unmap().String(), nil
+	}
+	if pfx, err := netip.ParsePrefix(s); err == nil {
+		return pfx.Addr().Unmap().String(), nil
+	}
+	return "", errors.New("invalid source_ip: must be a valid local IPv4 or IPv6 address (e.g. 10.255.255.10)")
 }
 
 func (s *Server) handleListRouters(c *gin.Context) {
@@ -552,6 +578,16 @@ func (s *Server) handleCreateRouter(c *gin.Context) {
 		enabled = *req.Enabled
 	}
 
+	var sourceIP string
+	if req.SourceIP != nil {
+		var srcErr error
+		sourceIP, srcErr = normalizeSourceIP(*req.SourceIP)
+		if srcErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": srcErr.Error()})
+			return
+		}
+	}
+
 	rtr := model.Router{
 		Name:                strings.TrimSpace(req.Name),
 		SiteCode:            strings.TrimSpace(req.SiteCode),
@@ -559,6 +595,7 @@ func (s *Server) handleCreateRouter(c *gin.Context) {
 		Vendor:              nonEmptyStrVal(req.Vendor, "junos"),
 		Host:                strings.TrimSpace(req.Host),
 		NetconfPort:         port,
+		SourceIP:            sourceIP,
 		Username:            strings.TrimSpace(req.Username),
 		AuthType:            nonEmptyStrVal(req.AuthType, "ssh_key"),
 		EncryptedCredential: model.LongText(enc),
@@ -604,6 +641,14 @@ func (s *Server) handleUpdateRouter(c *gin.Context) {
 	}
 	if req.NetconfPort > 0 {
 		rtr.NetconfPort = req.NetconfPort
+	}
+	if req.SourceIP != nil {
+		normSrc, srcErr := normalizeSourceIP(*req.SourceIP)
+		if srcErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": srcErr.Error()})
+			return
+		}
+		rtr.SourceIP = normSrc
 	}
 	if strings.TrimSpace(req.Username) != "" {
 		rtr.Username = strings.TrimSpace(req.Username)

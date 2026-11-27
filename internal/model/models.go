@@ -113,6 +113,7 @@ type Router struct {
 	Vendor              string     `gorm:"size:32;not null;default:'junos'" json:"vendor"`
 	Host                string     `gorm:"size:128;not null" json:"host"`
 	NetconfPort         int        `gorm:"not null;default:830" json:"netconf_port"`
+	SourceIP            string     `gorm:"column:source_ip;size:64;not null;default:''" json:"source_ip"` // Optional local Loopback/Management source IP
 	Username            string     `gorm:"size:64;not null" json:"username"`
 	AuthType            string     `gorm:"size:16;not null;default:'ssh_key'" json:"auth_type"` // ssh_key | password
 	EncryptedCredential LongText   `gorm:"not null" json:"-"`
@@ -204,7 +205,8 @@ type Customer struct {
 	ID                  uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
 	CustomerCode        string    `gorm:"size:64;uniqueIndex;not null" json:"customer_code"`
 	CustomerName        string    `gorm:"size:128;not null" json:"customer_name"`
-	ASN                 uint32    `gorm:"index;not null" json:"asn"`
+	ASN                 uint32    `gorm:"index;not null" json:"asn"`                      // Primary / IPv4 ASN (covers IPv4+IPv6 if ASNV6 == 0)
+	ASNV6               uint32    `gorm:"column:asn_v6;not null;default:0" json:"asn_v6"` // Optional dedicated IPv6 ASN (0 = same as ASN)
 	AsSetV4             string    `gorm:"size:128;not null;default:''" json:"as_set_v4"`
 	AsSetV6             string    `gorm:"size:128;not null;default:''" json:"as_set_v6"`
 	IRRSources          string    `gorm:"size:256;not null;default:''" json:"irr_sources"`
@@ -218,6 +220,14 @@ type Customer struct {
 	Remark              string    `gorm:"size:512;not null;default:''" json:"remark"`
 	CreatedAt           time.Time `gorm:"not null" json:"created_at"`
 	UpdatedAt           time.Time `gorm:"not null" json:"updated_at"`
+}
+
+// EffectiveASN returns ASNV6 when af == 6 and a dedicated IPv6 ASN is configured; otherwise returns ASN.
+func (c Customer) EffectiveASN(af int) uint32 {
+	if af == 6 && c.ASNV6 > 0 {
+		return c.ASNV6
+	}
+	return c.ASN
 }
 
 func (Customer) TableName() string { return "customers" }

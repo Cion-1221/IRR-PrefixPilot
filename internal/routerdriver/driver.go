@@ -12,10 +12,11 @@ import (
 // ErrConfigurationLocked indicates a human operator currently holds a CLI lock or has uncommitted candidate changes.
 var ErrConfigurationLocked = errors.New("router candidate configuration is locked or has uncommitted changes")
 
-// ConnectionSpec contains decrypted connection details needed by a vendor router driver.
+// ConnectionSpec contains decrypted connection details and resolved outbound source IP needed by a vendor router driver.
 type ConnectionSpec struct {
 	Router              model.Router
 	DecryptedCredential string
+	EffectiveSourceIP   string // Per-router SourceIP if configured, otherwise global router_default_source_ip
 }
 
 // CollectedPrefixList represents a single prefix-list extracted from a live router.

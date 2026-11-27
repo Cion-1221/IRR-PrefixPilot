@@ -29,8 +29,8 @@
 
 ## 1. 核心功能概览
 
-* **纯 IRR 驱动（`bgpq4` 原生 IPv4 + IPv6 双栈）**：完美适配单一统一 `AS-SET` 同时包含 IPv4（`route`）与 IPv6（`route6`）的场景——只需填写一个主 `AS-SET`（也支持可选独立 IPv6 `AS-SET` 覆盖，或未填时自动降级查 `AS<ASN>`），系统自动并发执行 `bgpq4 -4` 与 `bgpq4 -6`；支持 `-A` 连续子网聚合、手工补充网段，以及**空列表拦截**、**客户级最大条数熔断（支持 1K~15K+）**、**单次暴跌保护（`drop_guard_pct`）**三重防呆。
-* **全字典化点选配置**：支持在 Web 端自定义多台边界 Router、`logical-systems`、`routing-instances`、BGP Communities 与产品线预设（亦支持通过只读 NETCONF `Scan Dict` 从现网路由器一键扫描导入）。
+* **纯 IRR 驱动（`bgpq4` 全场景 IPv4 + IPv6 双栈）**：全面覆盖各类现网客户注册形态——支持**单 ASN 包含 `v4+v6`** 或**独立的 `IPv4 ASN` + `IPv6 ASN`**，支持 **`IPv4 AS-SET` / `IPv6 AS-SET` 分开独立填写**或**填同一个代表共用 `AS-SET`**（留空时自动分别降级查询 `AS<IPv4 ASN>` / `AS<IPv6 ASN>`）；支持 `-A` 连续子网聚合、手工补充网段，以及**空列表拦截**、**客户级最大条数熔断（支持 1K~15K+）**、**单次暴跌保护（`drop_guard_pct`）**三重防呆。
+* **全字典化点选与指定源 IP（Loopback IP）出向连接**：支持在 Web 端配置服务器连接路由器的**出向源 IP（如 Loopback IP，支持全局默认 + 单台 Router 独立指定）**，精准匹配路由器 `lo0` 防火墙白名单；同时支持在 Web 端自定义多台边界 Router、`logical-systems`、`routing-instances`、BGP Communities 与产品线预设（亦支持通过只读 NETCONF `Scan Dict` 一键扫描导入）。
 * **四步 BGP Peer 开局向导与永久归档**：支持单栈（`IPv4` / `IPv6`）或**一键双栈（`Dual-Stack: IPv4 + IPv6`）**同时开通并生成两套绑定记录（`PL-C-...` 与 `PL-C-...-V6`）；下拉选择 Router / LSYS / VR 并勾选 Community，一键渲染加固后的标准 Junos `set` 开局配置（杜绝 `0.0.0.0/0` / `::/0` 临时裸奔、强制黑洞 `next-hop discard`、消除 `then next term` 穿透漏洞），配置永久保存在对应 Peer 档案中。
 * **三种同步模式与双轨历史版本库**：每个 Peer 独立设置 `observe_only`（只生成不下发）、`manual_approve`（人工审批下发）、`auto_apply`（自动下发）；同时保留 `bgpq4` 历史版本与路由器实际 `prefix-list` 类 Oxidized 历史版本，集成 **Monaco 万行级虚拟滚动 Diff 对比器**（支持 **Light / Dark / Auto** 三种主题）与一键 NETCONF 回滚。
 * **现网零冲击原子下发**：路由器内核级正则锁死仅允许修改 `PL-*` 前缀表 + NETCONF 独占锁（自动避让人工 CLI 未提交变更）+ `replace:` 局部更新 + 候选 Diff 范围断言 + `commit check` + 分批 `commit synchronize`。
@@ -381,14 +381,15 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
      - **初始密码**：`Admin@2026`
    - 登录后**立即点击右上角钥匙图标修改管理员密码**；如需分配团队账号，可在 **System & Logs → RBAC Users** 中创建 `operator`（日常开局与审批）或 `viewer`（只读查看）账号。
 
-2. **录入边界路由器并建立字典库（`Routers & Communities`）**
+2. **配置出向源 IP（Loopback IP）、录入路由器与建立字典库（`Routers & Communities`）**
+   - 若边界路由器 `lo0` 防火墙限制必须由服务器的特定 IP（如 Loopback IP）发起连接，可在 **Routers** 页面右上角直接填写保存全局 **Default Source / Loopback IP**（或在新增/编辑某台 Router 时单独填写 **Outbound Source / Loopback IP** 覆盖）。
    - 进入 **Routers → Add Border Router**，填写路由器主机名、机房代号、管理 IP、端口 `830`、账号 `irr-bot`，并将 `./irr_bot_ed25519` 私钥全文粘贴保存（保存后私钥已加密入库，可在服务器执行 `shred -u ./irr_bot_ed25519*` 销毁本地临时密钥文件）。
-   - 点击该路由器的 **Test** 按钮确认 SSH NETCONF 连通成功。
+   - 点击该路由器的 **Test** 按钮确认通过指定源 IP 建立 SSH NETCONF 连通成功。
    - 点击 **Scan Dict** 一键从路由器自动扫描导入现存的 `Logical-Systems`、`Routing-Instances` 与 `BGP Communities`（也可在上方对应标签页纯手工新增定义各业务场景下的自定义实例名与产品线预设 `Product Profiles`）。
    - 点击 **Collect** 采集一次路由器上当前所有的实际 `prefix-list` 作为基准版本。
 
 3. **录入下游客户并拉取 IRR（`Customers & IRR`）**
-   - 点击 **Add Customer** 录入客户简称、客户 `ASN`、主 `AS-SET`（若客户一个 `AS-SET` 同时包含 IPv4+IPv6，只需填这一个字段即可；若有单独 IPv6 `AS-SET` 可选填覆盖）及 IPv4/IPv6 最大前缀条数上限，点击 **Query v4+v6** 立即并发拉取生成 IPv4 与 IPv6 快照版本。
+   - 点击 **Add Customer** 录入客户简称、**IPv4 / 主 ASN**（若客户 IPv6 使用另一个独立 ASN，填在 **IPv6 ASN** 即可；留空则代表单 ASN 同时包含 `v4+v6`）、**IPv4 AS-SET** 与 **IPv6 AS-SET**（支持分开填不同 `AS-SET`、填相同名字代表共用同一个 `AS-SET`，或留空直接按各自 ASN 查询）及最大前缀条数上限，点击 **Query v4+v6** 立即并发拉取生成 IPv4 与 IPv6 快照版本。
 
 4. **配置 Peer 绑定与三阶段零风险割接（`Peers & Config Vault`）**
    - 点击 **New Customer Peer Wizard**：选择客户与目标 Router（双上联可一次勾选两台） $\rightarrow$ 选择单栈或 **Dual-Stack（一次同时开通 IPv4 + IPv6 两个 Peer）**，并从下拉框选择目标 `Logical-System` 与 `Routing-Instance` $\rightarrow$ 勾选需要附加的 BGP Communities $\rightarrow$ 预览并持久保存标准开局配置。

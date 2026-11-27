@@ -22,6 +22,7 @@ const custForm = ref({
   customer_code: '',
   customer_name: '',
   asn: 136038,
+  asn_v6: '' as string | number,
   as_set_v4: '',
   as_set_v6: '',
   irr_sources: '',
@@ -63,6 +64,7 @@ function openNewCustomer() {
     customer_code: '',
     customer_name: '',
     asn: 65001,
+    asn_v6: '',
     as_set_v4: '',
     as_set_v6: '',
     irr_sources: '',
@@ -84,6 +86,7 @@ function openEditCustomer(c: any) {
     customer_code: c.customer_code,
     customer_name: c.customer_name,
     asn: c.asn,
+    asn_v6: c.asn_v6 && c.asn_v6 > 0 ? c.asn_v6 : '',
     as_set_v4: c.as_set_v4,
     as_set_v6: c.as_set_v6,
     irr_sources: c.irr_sources,
@@ -106,12 +109,14 @@ async function saveCustomer() {
       .map((x) => x.trim())
       .filter(Boolean)
 
+  const parsedV6ASN = Number(custForm.value.asn_v6)
   const payload = {
     customer_code: custForm.value.customer_code,
     customer_name: custForm.value.customer_name,
     asn: Number(custForm.value.asn),
-    as_set_v4: custForm.value.as_set_v4,
-    as_set_v6: custForm.value.as_set_v6,
+    asn_v6: Number.isFinite(parsedV6ASN) && parsedV6ASN > 0 ? parsedV6ASN : 0,
+    as_set_v4: custForm.value.as_set_v4.trim(),
+    as_set_v6: custForm.value.as_set_v6.trim(),
     irr_sources: custForm.value.irr_sources,
     aggregate_enabled: custForm.value.aggregate_enabled,
     max_prefixes_v4: Number(custForm.value.max_prefixes_v4),
@@ -198,6 +203,18 @@ function getSnap(c: any, af: number) {
   return (c.snapshots || []).find((s: any) => s.address_family === af)
 }
 
+function resolveCustomerTarget(c: any, af: 4 | 6): string {
+  const v4Set = (c.as_set_v4 || '').trim()
+  const v6Set = (c.as_set_v6 || '').trim()
+  if (af === 6) {
+    if (v6Set) return v6Set
+    if (c.asn_v6 && c.asn_v6 > 0 && c.asn_v6 !== c.asn) return `AS${c.asn_v6}`
+    if (v4Set) return v4Set
+    return `AS${c.asn_v6 && c.asn_v6 > 0 ? c.asn_v6 : c.asn}`
+  }
+  return v4Set || `AS${c.asn}`
+}
+
 onMounted(loadCustomers)
 </script>
 
@@ -207,8 +224,8 @@ onMounted(loadCustomers)
       <div>
         <h2 style="margin: 0; font-size: 20px">Customers &amp; IRR (`bgpq4`) History</h2>
         <p style="margin: 4px 0 0; color: var(--text-muted); font-size: 13px">
-          Supports unified Dual-Stack <code>AS-SET</code> objects (automatically queries both <code>bgpq4 -4</code> &amp;
-          <code>bgpq4 -6</code>, or falls back to <code>AS&lt;ASN&gt;</code>), per-AF ceilings, and historical revisions
+          Supports single Dual-Stack ASN or separate IPv4/IPv6 ASNs, shared or independent IPv4/IPv6
+          <code>AS-SET</code> objects, per-AF ceilings, and historical <code>bgpq4</code> revisions
         </p>
       </div>
       <button v-if="canWrite" class="btn btn-primary btn-sm" @click="openNewCustomer">
@@ -242,16 +259,24 @@ onMounted(loadCustomers)
               <strong class="mono">{{ c.customer_code }}</strong>
               <div style="font-size: 12px; color: var(--text-muted)">{{ c.customer_name }}</div>
             </td>
-            <td class="mono">AS{{ c.asn }}</td>
             <td class="mono">
-              <template v-if="c.as_set_v6 && c.as_set_v6 !== c.as_set_v4">
-                <div>v4: {{ c.as_set_v4 || `AS${c.asn}` }}</div>
-                <div style="font-size: 11.5px; color: var(--text-muted)">v6: {{ c.as_set_v6 }}</div>
+              <template v-if="c.asn_v6 && c.asn_v6 !== c.asn">
+                <div>v4: AS{{ c.asn }}</div>
+                <div style="font-size: 11.5px; color: var(--text-muted)">v6: AS{{ c.asn_v6 }}</div>
               </template>
               <template v-else>
-                <span v-if="c.as_set_v4">{{ c.as_set_v4 }}</span>
-                <span v-else class="badge badge-neutral">Auto: AS{{ c.asn }}</span>
-                <span class="badge badge-neutral" style="margin-left: 6px">v4+v6</span>
+                <span>AS{{ c.asn }}</span>
+                <span class="badge badge-neutral" style="margin-left: 5px">v4+v6</span>
+              </template>
+            </td>
+            <td class="mono">
+              <template v-if="resolveCustomerTarget(c, 4) === resolveCustomerTarget(c, 6)">
+                <span>{{ resolveCustomerTarget(c, 4) }}</span>
+                <span class="badge badge-neutral" style="margin-left: 6px">Shared v4+v6</span>
+              </template>
+              <template v-else>
+                <div>v4: {{ resolveCustomerTarget(c, 4) }}</div>
+                <div style="font-size: 11.5px; color: var(--text-muted)">v6: {{ resolveCustomerTarget(c, 6) }}</div>
               </template>
               <span v-if="c.aggregate_enabled" class="badge badge-info" style="margin-left: 6px">-A</span>
             </td>
@@ -351,16 +376,41 @@ onMounted(loadCustomers)
                 <input v-model="custForm.customer_name" class="input" placeholder="AllCloud Network Ltd." required />
               </div>
               <div class="form-field">
-                <label>Customer ASN *</label>
+                <label>IPv4 / Primary ASN * (Covers v4+v6 if IPv6 ASN is blank)</label>
                 <input v-model.number="custForm.asn" type="number" min="1" class="input mono" required />
               </div>
               <div class="form-field">
-                <label>Primary AS-SET (Unified IPv4 + IPv6 — blank queries AS&lt;ASN&gt;)</label>
-                <input v-model="custForm.as_set_v4" class="input mono" placeholder="AS-ALLCLOUD (used for both -4 and -6)" />
+                <label>IPv6 ASN (Optional — enter only if v6 uses a different ASN)</label>
+                <input
+                  v-model="custForm.asn_v6"
+                  type="number"
+                  min="1"
+                  class="input mono"
+                  placeholder="Blank = same ASN as IPv4"
+                />
               </div>
               <div class="form-field">
-                <label>IPv6 AS-SET Override (Leave blank if Primary AS-SET has IPv4+IPv6)</label>
-                <input v-model="custForm.as_set_v6" class="input mono" placeholder="Optional separate v6 AS-SET" />
+                <label>IPv4 AS-SET (Optional — blank queries AS&lt;IPv4 ASN&gt;)</label>
+                <input v-model="custForm.as_set_v4" class="input mono" placeholder="e.g. AS-ALLCLOUD" />
+              </div>
+              <div class="form-field">
+                <label style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
+                  <span>IPv6 AS-SET (Optional — same as v4 if shared, or separate)</span>
+                  <button
+                    v-if="custForm.as_set_v4"
+                    type="button"
+                    class="btn btn-sm"
+                    style="padding: 1px 7px; font-size: 11px"
+                    @click="custForm.as_set_v6 = custForm.as_set_v4"
+                  >
+                    Same as IPv4
+                  </button>
+                </label>
+                <input
+                  v-model="custForm.as_set_v6"
+                  class="input mono"
+                  placeholder="Same AS-SET, separate v6 AS-SET, or blank"
+                />
               </div>
               <div class="form-field">
                 <label>Custom IRR Sources (-S Override)</label>
@@ -420,7 +470,14 @@ onMounted(loadCustomers)
       <div class="modal-panel wide">
         <div class="modal-header">
           <div>
-            <strong>bgpq4 Revision History — {{ selectedCustomer?.customer_code }} (AS{{ selectedCustomer?.asn }})</strong>
+            <strong>
+              bgpq4 Revision History — {{ selectedCustomer?.customer_code }} (AS{{ selectedCustomer?.asn
+              }}{{
+                selectedCustomer?.asn_v6 && selectedCustomer?.asn_v6 !== selectedCustomer?.asn
+                  ? ` / v6 AS${selectedCustomer.asn_v6}`
+                  : ''
+              }})
+            </strong>
           </div>
           <div style="display: flex; gap: 8px; align-items: center">
             <div class="tabs">

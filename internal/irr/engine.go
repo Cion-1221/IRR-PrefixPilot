@@ -83,21 +83,26 @@ type FetchOutcome struct {
 	ErrorMessage       string
 }
 
-// ResolveQueryTarget determines the IRR object to query: AS-SET if configured, otherwise AS<ASN>.
+// ResolveQueryTarget determines the IRR object to query for IPv4 (af=4) or IPv6 (af=6),
+// supporting separate or identical IPv4/IPv6 AS-SETs, single dual-stack ASN, or separate IPv4 & IPv6 ASNs.
 func ResolveQueryTarget(cust *model.Customer, af int) string {
 	if af == 6 {
 		if t := strings.TrimSpace(cust.AsSetV6); t != "" {
 			return t
 		}
+		// If customer uses a dedicated IPv6 ASN and left AsSetV6 blank, query AS<ASNV6> directly.
+		if cust.ASNV6 > 0 && cust.ASNV6 != cust.ASN {
+			return fmt.Sprintf("AS%d", cust.ASNV6)
+		}
 		if t := strings.TrimSpace(cust.AsSetV4); t != "" {
 			return t
 		}
-		return fmt.Sprintf("AS%d", cust.ASN)
+		return fmt.Sprintf("AS%d", cust.EffectiveASN(6))
 	}
 	if t := strings.TrimSpace(cust.AsSetV4); t != "" {
 		return t
 	}
-	return fmt.Sprintf("AS%d", cust.ASN)
+	return fmt.Sprintf("AS%d", cust.EffectiveASN(4))
 }
 
 // FetchCustomer executes bgpq4 for one customer and address family, merges extra static prefixes,
