@@ -2,7 +2,7 @@
 name: "irr-prefixpilot"
 arch: "amd64"
 platform: "linux"
-version: "1.1.1"
+version: "1.1.2"
 section: "net"
 priority: "optional"
 maintainer: "Alan <alan.xiao@cionsiu.com>"
@@ -17,6 +17,9 @@ license: "MIT"
 
 depends:
   - bgpq4
+
+scripts:
+  postinstall: ./deploy/postinst.sh
 
 contents:
   - src: ./dist/irr-prefixpilot
