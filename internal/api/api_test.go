@@ -1,0 +1,213 @@
+// Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"irr-prefixpilot/internal/config"
+	"irr-prefixpilot/internal/irr"
+	"irr-prefixpilot/internal/repository"
+	"irr-prefixpilot/internal/routerdriver"
+	"irr-prefixpilot/internal/service"
+	"irr-prefixpilot/pkg/crypto"
+	"irr-prefixpilot/pkg/logger"
+)
+
+type fakeIRRRunner struct{}
+
+func (fakeIRRRunner) Run(_ context.Context, _ string, _ ...string) ([]byte, []byte, error) {
+	return []byte(`{"ipp_prefixes":[{"prefix":"203.0.113.0/24","exact":true},{"prefix":"198.51.100.0/22","exact":true}]}`), nil, nil
+}
+
+type fakeRouterDriver struct {
+	lists []routerdriver.CollectedPrefixList
+}
+
+func (f *fakeRouterDriver) Vendor() string { return "junos" }
+func (f *fakeRouterDriver) TestConnection(_ context.Context, _ routerdriver.ConnectionSpec) (string, error) {
+	return "Connected MX10003", nil
+}
+func (f *fakeRouterDriver) DiscoverMetadata(_ context.Context, _ routerdriver.ConnectionSpec) (*routerdriver.DiscoveredMetadata, error) {
+	return &routerdriver.DiscoveredMetadata{
+		LogicalSystems:   []string{"ASLINE"},
+		RoutingInstances: []string{"AS18013-DIA"},
+		Communities: []routerdriver.DiscoveredCommunity{
+			{PolicyName: "COMM-TEST-ADVERT", CommunityValue: "18013:9999"},
+		},
+	}, nil
+}
+func (f *fakeRouterDriver) CollectPrefixLists(_ context.Context, _ routerdriver.ConnectionSpec) ([]routerdriver.CollectedPrefixList, error) {
+	return f.lists, nil
+}
+func (f *fakeRouterDriver) PushPrefixListBatch(_ context.Context, _ routerdriver.ConnectionSpec, items []routerdriver.PrefixListUpdateItem, _ int, _ string) (*routerdriver.PushReceipt, error) {
+	return &routerdriver.PushReceipt{BatchesCommitted: 1, TotalLinesPushed: len(items), DurationMs: 42, CommitLog: "OK"}, nil
+}
+
+func TestEndToEndAPIWorkflow(t *testing.T) {
+	cfg := &config.Config{
+		Server:   config.ServerConfig{Listen: "127.0.0.1:0"},
+		Database: config.DatabaseConfig{Driver: "sqlite", DSN: ":memory:"},
+		Security: config.SecurityConfig{
+			MasterKey:      "0123456789abcdef0123456789abcdef",
+			JWTSecret:      "jwt-secret-key-at-least-16-chars!",
+			JWTExpireHours: 24,
+		},
+		Runtime: config.RuntimeConfig{Bgpq4Path: "bgpq4", LogDir: t.TempDir()},
+	}
+
+	logMgr, err := logger.NewManager(cfg.Runtime.LogDir, 30, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logMgr.Close()
+
+	cipher, _ := crypto.NewCipher(cfg.Security.MasterKey)
+	db, err := repository.OpenDatabase(cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := repository.New(db)
+	irrEng := irr.NewEngine("bgpq4", fakeIRRRunner{})
+	fakeDrv := &fakeRouterDriver{
+		lists: []routerdriver.CollectedPrefixList{
+			{LogicalSystem: "ASLINE", PrefixListName: "PL-C-LS-ASLINE-ALLCLOUD-AS136038", RawPrefixes: []string{"0.0.0.0/0"}},
+		},
+	}
+
+	svc, err := service.New(cfg, repo, cipher, irrEng, []routerdriver.Driver{fakeDrv}, logMgr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Scheduler().Stop()
+
+	srv := NewServer(cfg, svc, cipher, nil)
+	h := srv.Engine()
+
+	doReq := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Login with seeded admin account
+	loginResp := doReq(http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"username": "admin",
+		"password": "Admin@2026",
+	})
+	if loginResp.Code != http.StatusOK {
+		t.Fatalf("login failed (%d): %s", loginResp.Code, loginResp.Body.String())
+	}
+	var loginData struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(loginResp.Body.Bytes(), &loginData)
+
+	// 2. Create Router
+	rtrResp := doReq(http.MethodPost, "/api/v1/routers", loginData.Token, map[string]any{
+		"name":           "HKG4.1DHD1.D1.R10.MX10K3",
+		"site_code":      "HKG4",
+		"ipt_summary":    "NTT / PCCWG / CMI / CTGNET",
+		"host":           "10.255.0.10",
+		"username":       "irr-bot",
+		"auth_type":      "password",
+		"credential":     "secret-pass",
+		"available_lsys": []string{"ASLINE"},
+	})
+	if rtrResp.Code != http.StatusCreated {
+		t.Fatalf("create router failed (%d): %s", rtrResp.Code, rtrResp.Body.String())
+	}
+
+	// 2b. Define custom Logical-System, Routing-Instance, and BGP Community via Web APIs
+	lsResp := doReq(http.MethodPost, "/api/v1/logical-systems", loginData.Token, map[string]any{
+		"name":        "ASLINE",
+		"router_ids":  []uint64{1},
+		"description": "Custom Logical System defined in Web UI",
+	})
+	if lsResp.Code != http.StatusCreated {
+		t.Fatalf("create logical-system failed (%d): %s", lsResp.Code, lsResp.Body.String())
+	}
+
+	riResp := doReq(http.MethodPost, "/api/v1/routing-instances", loginData.Token, map[string]any{
+		"name":          "VR-TRANSIT-CORE",
+		"instance_type": "virtual-router",
+		"router_ids":    []uint64{1},
+		"description":   "Custom Routing Instance defined in Web UI",
+	})
+	if riResp.Code != http.StatusCreated {
+		t.Fatalf("create routing-instance failed (%d): %s", riResp.Code, riResp.Body.String())
+	}
+
+	commResp := doReq(http.MethodPost, "/api/v1/communities", loginData.Token, map[string]any{
+		"policy_name":     "COMM-UPSTREAM-ADVERT",
+		"community_value": "65000:100",
+		"category":        "ipt_advert",
+	})
+	if commResp.Code != http.StatusCreated {
+		t.Fatalf("create community failed (%d): %s", commResp.Code, commResp.Body.String())
+	}
+
+	// 3. Create Customer & Refresh IRR
+	custResp := doReq(http.MethodPost, "/api/v1/customers", loginData.Token, map[string]any{
+		"customer_code": "ALLCLOUD",
+		"customer_name": "AllCloud Tech Ltd.",
+		"asn":           136038,
+		"as_set_v4":     "AS-ALLCLOUD",
+	})
+	if custResp.Code != http.StatusCreated {
+		t.Fatalf("create customer failed (%d): %s", custResp.Code, custResp.Body.String())
+	}
+
+	// 4. Create Peer with RefreshIRRFirst + manual_approve mode
+	peerResp := doReq(http.MethodPost, "/api/v1/peers", loginData.Token, map[string]any{
+		"customer_id":       1,
+		"router_ids":        []uint64{1},
+		"logical_system":    "ASLINE",
+		"address_family":    4,
+		"neighbor_ip":       "10.1.10.151",
+		"local_ip_cidr":     "10.1.10.150/31",
+		"interface_name":    "ae2",
+		"vlan_unit":         622,
+		"community_ids":     []uint64{2, 3},
+		"sync_mode":         "manual_approve",
+		"refresh_irr_first": true,
+	})
+	if peerResp.Code != http.StatusCreated {
+		t.Fatalf("create peer failed (%d): %s", peerResp.Code, peerResp.Body.String())
+	}
+
+	// 5. Run full pipeline -> should collect 0.0.0.0/0 from router and create pending approval ticket!
+	if _, err := svc.RunFullPipeline(context.Background(), "test"); err != nil {
+		t.Fatalf("RunFullPipeline: %v", err)
+	}
+
+	tasksResp := doReq(http.MethodGet, "/api/v1/tasks/pending", loginData.Token, nil)
+	if tasksResp.Code != http.StatusOK || !bytes.Contains(tasksResp.Body.Bytes(), []byte("PL-C-LS-ASLINE-ALLCLOUD-AS136038")) {
+		t.Fatalf("expected pending task, got (%d): %s", tasksResp.Code, tasksResp.Body.String())
+	}
+
+	// 6. Approve pending ticket #1 -> pushes via fakeRouterDriver and marks Peer in_sync!
+	appResp := doReq(http.MethodPost, "/api/v1/tasks/1/approve", loginData.Token, nil)
+	if appResp.Code != http.StatusOK {
+		t.Fatalf("approve task failed (%d): %s", appResp.Code, appResp.Body.String())
+	}
+
+	diffResp := doReq(http.MethodGet, "/api/v1/peers/1/live-diff", loginData.Token, nil)
+	if diffResp.Code != http.StatusOK || bytes.Contains(diffResp.Body.Bytes(), []byte(`"has_changes":true`)) {
+		t.Fatalf("expected zero live diff after approval, got: %s", diffResp.Body.String())
+	}
+}

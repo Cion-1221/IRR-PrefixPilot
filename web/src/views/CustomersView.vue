@@ -1,0 +1,435 @@
+<!-- // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com> -->
+<script setup lang="ts">
+// Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+
+import { onMounted, ref } from 'vue'
+import { History, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
+import MonacoDiffViewer from '../components/MonacoDiffViewer.vue'
+import { apiRequest } from '../api/client'
+import { useAuth } from '../composables/useAuth'
+import { useToast } from '../composables/useToast'
+
+const { canWrite } = useAuth()
+const { notify } = useToast()
+
+const customers = ref<any[]>([])
+const busyCustId = ref<number | null>(null)
+
+// Customer modal
+const showCustModal = ref(false)
+const editingCustId = ref<number | null>(null)
+const custForm = ref({
+  customer_code: '',
+  customer_name: '',
+  asn: 136038,
+  as_set_v4: '',
+  as_set_v6: '',
+  irr_sources: '',
+  aggregate_enabled: true,
+  max_prefixes_v4: 2000,
+  max_prefixes_v6: 2000,
+  drop_guard_pct: 80,
+  extra_v4_lines: '',
+  extra_v6_lines: '',
+  enabled: true,
+  remark: '',
+})
+
+// IRR History & Diff Drawer
+const showHistoryModal = ref(false)
+const selectedCustomer = ref<any>(null)
+const historyAF = ref<4 | 6>(4)
+const revisions = ref<any[]>([])
+const fromVer = ref<number>(0)
+const toVer = ref<number>(0)
+const diffResult = ref<any>(null)
+
+async function loadCustomers() {
+  customers.value = (await apiRequest<any[]>('/customers')) || []
+}
+
+function parseLinesJSON(raw: string): string {
+  try {
+    const arr = JSON.parse(raw || '[]')
+    return Array.isArray(arr) ? arr.join('\n') : ''
+  } catch {
+    return ''
+  }
+}
+
+function openNewCustomer() {
+  editingCustId.value = null
+  custForm.value = {
+    customer_code: '',
+    customer_name: '',
+    asn: 65001,
+    as_set_v4: '',
+    as_set_v6: '',
+    irr_sources: '',
+    aggregate_enabled: true,
+    max_prefixes_v4: 2000,
+    max_prefixes_v6: 2000,
+    drop_guard_pct: 80,
+    extra_v4_lines: '',
+    extra_v6_lines: '',
+    enabled: true,
+    remark: '',
+  }
+  showCustModal.value = true
+}
+
+function openEditCustomer(c: any) {
+  editingCustId.value = c.id
+  custForm.value = {
+    customer_code: c.customer_code,
+    customer_name: c.customer_name,
+    asn: c.asn,
+    as_set_v4: c.as_set_v4,
+    as_set_v6: c.as_set_v6,
+    irr_sources: c.irr_sources,
+    aggregate_enabled: c.aggregate_enabled,
+    max_prefixes_v4: c.max_prefixes_v4,
+    max_prefixes_v6: c.max_prefixes_v6,
+    drop_guard_pct: c.drop_guard_pct,
+    extra_v4_lines: parseLinesJSON(c.extra_prefixes_v4_json),
+    extra_v6_lines: parseLinesJSON(c.extra_prefixes_v6_json),
+    enabled: c.enabled,
+    remark: c.remark,
+  }
+  showCustModal.value = true
+}
+
+async function saveCustomer() {
+  const splitLines = (s: string) =>
+    s
+      .split(/\r?\n|,/)
+      .map((x) => x.trim())
+      .filter(Boolean)
+
+  const payload = {
+    customer_code: custForm.value.customer_code,
+    customer_name: custForm.value.customer_name,
+    asn: Number(custForm.value.asn),
+    as_set_v4: custForm.value.as_set_v4,
+    as_set_v6: custForm.value.as_set_v6,
+    irr_sources: custForm.value.irr_sources,
+    aggregate_enabled: custForm.value.aggregate_enabled,
+    max_prefixes_v4: Number(custForm.value.max_prefixes_v4),
+    max_prefixes_v6: Number(custForm.value.max_prefixes_v6),
+    drop_guard_pct: Number(custForm.value.drop_guard_pct),
+    extra_prefixes_v4_json: JSON.stringify(splitLines(custForm.value.extra_v4_lines)),
+    extra_prefixes_v6_json: JSON.stringify(splitLines(custForm.value.extra_v6_lines)),
+    enabled: custForm.value.enabled,
+    remark: custForm.value.remark,
+  }
+
+  try {
+    if (editingCustId.value) {
+      await apiRequest(`/customers/${editingCustId.value}`, { method: 'PUT', body: JSON.stringify(payload) })
+    } else {
+      await apiRequest('/customers', { method: 'POST', body: JSON.stringify(payload) })
+    }
+    notify('Customer saved.', 'success')
+    showCustModal.value = false
+    await loadCustomers()
+  } catch (err: any) {
+    notify(err.message, 'error')
+  }
+}
+
+async function deleteCustomer(id: number) {
+  if (!confirm('Delete this customer?')) return
+  try {
+    await apiRequest(`/customers/${id}`, { method: 'DELETE' })
+    notify('Customer deleted.', 'success')
+    await loadCustomers()
+  } catch (err: any) {
+    notify(err.message, 'error')
+  }
+}
+
+async function refreshIRR(c: any) {
+  busyCustId.value = c.id
+  try {
+    const res = await apiRequest<{ outcomes: any[] }>(`/customers/${c.id}/refresh-irr`, { method: 'POST' })
+    const summary = (res.outcomes || [])
+      .map((o) => `IPv${o.AddressFamily}: ${o.PrefixCount} pfxs (${o.Status})`)
+      .join(' | ')
+    notify(`${c.customer_code} bgpq4 refreshed — ${summary}`, 'success')
+    await loadCustomers()
+  } catch (err: any) {
+    notify(err.message, 'error')
+  } finally {
+    busyCustId.value = null
+  }
+}
+
+async function openHistory(c: any, af: 4 | 6 = 4) {
+  selectedCustomer.value = c
+  historyAF.value = af
+  showHistoryModal.value = true
+  await loadCustomerRevisions()
+}
+
+async function loadCustomerRevisions() {
+  if (!selectedCustomer.value) return
+  revisions.value =
+    (await apiRequest<any[]>(`/customers/${selectedCustomer.value.id}/irr-revisions?af=${historyAF.value}`)) || []
+  diffResult.value = null
+  if (revisions.value.length >= 2) {
+    toVer.value = revisions.value[0].version_no
+    fromVer.value = revisions.value[1].version_no
+    await compareRevisions()
+  } else if (revisions.value.length === 1) {
+    toVer.value = revisions.value[0].version_no
+    fromVer.value = revisions.value[0].version_no
+    await compareRevisions()
+  }
+}
+
+async function compareRevisions() {
+  if (!selectedCustomer.value || !fromVer.value || !toVer.value) return
+  diffResult.value = await apiRequest(
+    `/customers/${selectedCustomer.value.id}/irr-diff?af=${historyAF.value}&from=v${fromVer.value}&to=v${toVer.value}`
+  )
+}
+
+function getSnap(c: any, af: number) {
+  return (c.snapshots || []).find((s: any) => s.address_family === af)
+}
+
+onMounted(loadCustomers)
+</script>
+
+<template>
+  <div style="display: flex; flex-direction: column; gap: 18px">
+    <div style="display: flex; justify-content: space-between; align-items: center">
+      <div>
+        <h2 style="margin: 0; font-size: 20px">Customers &amp; IRR (`bgpq4`) History</h2>
+        <p style="margin: 4px 0 0; color: var(--text-muted); font-size: 13px">
+          Configure customer ASN &amp; optional AS-SETs (falls back automatically to <code>AS&lt;ASN&gt;</code>),
+          per-customer ceilings, and inspect historical <code>bgpq4</code> revisions
+        </p>
+      </div>
+      <button v-if="canWrite" class="btn btn-primary btn-sm" @click="openNewCustomer">
+        <Plus :size="14" />
+        <span>Add Customer</span>
+      </button>
+    </div>
+
+    <div class="card">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Customer Code</th>
+            <th>ASN</th>
+            <th>IRR Query Target</th>
+            <th>Latest IPv4 (`bgpq4`)</th>
+            <th>Safeguards</th>
+            <th>Status</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-if="!customers.length">
+            <td colspan="7" style="text-align: center; padding: 26px; color: var(--text-muted)">
+              No customers registered yet. Click "Add Customer" to onboard a downstream BGP customer.
+            </td>
+          </tr>
+          <tr v-for="c in customers" :key="c.id">
+            <td>
+              <strong class="mono">{{ c.customer_code }}</strong>
+              <div style="font-size: 12px; color: var(--text-muted)">{{ c.customer_name }}</div>
+            </td>
+            <td class="mono">AS{{ c.asn }}</td>
+            <td class="mono">
+              <span v-if="c.as_set_v4">{{ c.as_set_v4 }}</span>
+              <span v-else class="badge badge-neutral">Auto: AS{{ c.asn }}</span>
+              <span v-if="c.aggregate_enabled" class="badge badge-info" style="margin-left: 6px">-A</span>
+            </td>
+            <td>
+              <template v-if="getSnap(c, 4)">
+                <strong>{{ getSnap(c, 4).prefix_count }}</strong> prefixes (v{{ getSnap(c, 4).latest_version_no }})
+                <span
+                  class="badge"
+                  style="margin-left: 6px"
+                  :class="getSnap(c, 4).fetch_status === 'ok' ? 'badge-success' : 'badge-warning'"
+                >
+                  {{ getSnap(c, 4).fetch_status }}
+                </span>
+              </template>
+              <span v-else style="color: var(--text-muted)">Not queried yet</span>
+            </td>
+            <td class="mono" style="font-size: 12px">
+              Max: {{ c.max_prefixes_v4 }} · DropGuard: {{ c.drop_guard_pct }}%
+            </td>
+            <td>
+              <span class="badge" :class="c.enabled ? 'badge-success' : 'badge-neutral'">
+                {{ c.enabled ? 'Enabled' : 'Disabled' }}
+              </span>
+            </td>
+            <td>
+              <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                <button
+                  v-if="canWrite"
+                  class="btn btn-sm"
+                  :disabled="busyCustId === c.id"
+                  @click="refreshIRR(c)"
+                >
+                  <RefreshCw :size="13" />
+                  <span>{{ busyCustId === c.id ? 'Querying...' : 'Query bgpq4' }}</span>
+                </button>
+                <button class="btn btn-sm" @click="openHistory(c, 4)">
+                  <History :size="13" />
+                  <span>IRR Revisions</span>
+                </button>
+                <button v-if="canWrite" class="btn btn-sm" @click="openEditCustomer(c)">Edit</button>
+                <button v-if="canWrite" class="btn btn-danger btn-sm" @click="deleteCustomer(c.id)">
+                  <Trash2 :size="13" />
+                </button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- MODAL: CUSTOMER UPSERT -->
+    <div v-if="showCustModal" class="modal-backdrop" @click.self="showCustModal = false">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <strong>{{ editingCustId ? 'Edit Customer & IRR Policy' : 'Onboard BGP Customer' }}</strong>
+          <button class="btn btn-sm" @click="showCustModal = false">Close</button>
+        </div>
+        <form @submit.prevent="saveCustomer">
+          <div class="modal-body" style="display: flex; flex-direction: column; gap: 14px">
+            <div class="form-grid">
+              <div class="form-field">
+                <label>Customer Short Code *</label>
+                <input v-model="custForm.customer_code" class="input mono" placeholder="ALLCLOUD" required />
+              </div>
+              <div class="form-field">
+                <label>Customer Full Name *</label>
+                <input v-model="custForm.customer_name" class="input" placeholder="AllCloud Network Ltd." required />
+              </div>
+              <div class="form-field">
+                <label>Customer ASN *</label>
+                <input v-model.number="custForm.asn" type="number" min="1" class="input mono" required />
+              </div>
+              <div class="form-field">
+                <label>IPv4 AS-SET (Optional — blank queries AS&lt;ASN&gt;)</label>
+                <input v-model="custForm.as_set_v4" class="input mono" placeholder="AS-ALLCLOUD" />
+              </div>
+              <div class="form-field">
+                <label>IPv6 AS-SET (Optional)</label>
+                <input v-model="custForm.as_set_v6" class="input mono" placeholder="AS-ALLCLOUD-V6" />
+              </div>
+              <div class="form-field">
+                <label>Custom IRR Sources (-S Override)</label>
+                <input v-model="custForm.irr_sources" class="input mono" placeholder="Inherit global default if empty" />
+              </div>
+              <div class="form-field">
+                <label>Max IPv4 Prefixes Ceiling (1K–15K+ supported)</label>
+                <input v-model.number="custForm.max_prefixes_v4" type="number" class="input mono" />
+              </div>
+              <div class="form-field">
+                <label>Max IPv6 Prefixes Ceiling</label>
+                <input v-model.number="custForm.max_prefixes_v6" type="number" class="input mono" />
+              </div>
+              <div class="form-field">
+                <label>Sudden Drop Guard (%)</label>
+                <input v-model.number="custForm.drop_guard_pct" type="number" min="1" max="100" class="input mono" />
+              </div>
+            </div>
+
+            <div class="form-grid">
+              <div class="form-field">
+                <label>Static Extra IPv4 Prefixes (One CIDR per line, merged with bgpq4)</label>
+                <textarea v-model="custForm.extra_v4_lines" rows="3" class="textarea mono" placeholder="203.0.113.0/24" />
+              </div>
+              <div class="form-field">
+                <label>Static Extra IPv6 Prefixes (One CIDR per line)</label>
+                <textarea v-model="custForm.extra_v6_lines" rows="3" class="textarea mono" placeholder="2001:db8::/32" />
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label>Remark</label>
+              <input v-model="custForm.remark" class="input" />
+            </div>
+
+            <div style="display: flex; gap: 20px">
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+                <input v-model="custForm.aggregate_enabled" type="checkbox" />
+                <span>Enable <code>bgpq4 -A</code> Contiguous Subnet Aggregation</span>
+              </label>
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+                <input v-model="custForm.enabled" type="checkbox" />
+                <span>Customer Enabled</span>
+              </label>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn" @click="showCustModal = false">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save Customer</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- MODAL: IRR REVISION HISTORY & DIFF -->
+    <div v-if="showHistoryModal" class="modal-backdrop" @click.self="showHistoryModal = false">
+      <div class="modal-panel wide">
+        <div class="modal-header">
+          <div>
+            <strong>bgpq4 Revision History — {{ selectedCustomer?.customer_code }} (AS{{ selectedCustomer?.asn }})</strong>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center">
+            <div class="tabs">
+              <button class="tab-btn" :class="{ active: historyAF === 4 }" @click="historyAF = 4; loadCustomerRevisions()">
+                IPv4
+              </button>
+              <button class="tab-btn" :class="{ active: historyAF === 6 }" @click="historyAF = 6; loadCustomerRevisions()">
+                IPv6
+              </button>
+            </div>
+            <button class="btn btn-sm" @click="showHistoryModal = false">Close</button>
+          </div>
+        </div>
+        <div class="modal-body" style="display: flex; flex-direction: column; gap: 14px">
+          <div v-if="!revisions.length" style="padding: 32px; text-align: center; color: var(--text-muted)">
+            No historical bgpq4 revisions recorded for IPv{{ historyAF }} yet.
+          </div>
+          <template v-else>
+            <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap">
+              <label>Compare From:</label>
+              <select v-model.number="fromVer" class="select" style="width: auto" @change="compareRevisions">
+                <option v-for="r in revisions" :key="r.id" :value="r.version_no">
+                  v{{ r.version_no }} ({{ r.prefix_count }} pfxs · {{ new Date(r.created_at).toLocaleString() }})
+                </option>
+              </select>
+              <label>To:</label>
+              <select v-model.number="toVer" class="select" style="width: auto" @change="compareRevisions">
+                <option v-for="r in revisions" :key="r.id" :value="r.version_no">
+                  v{{ r.version_no }} ({{ r.prefix_count }} pfxs · +{{ r.added_count }}/-{{ r.removed_count }})
+                </option>
+              </select>
+              <span v-if="diffResult" class="badge badge-info mono">
+                +{{ diffResult.added_count }} added / -{{ diffResult.removed_count }} removed
+              </span>
+            </div>
+
+            <MonacoDiffViewer
+              v-if="diffResult"
+              :original-text="diffResult.left_text || ''"
+              :modified-text="diffResult.right_text || ''"
+              :original-label="`bgpq4 Revision v${fromVer}`"
+              :modified-label="`bgpq4 Revision v${toVer}`"
+              height="440px"
+            />
+          </template>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

@@ -1,0 +1,14 @@
+# // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+dist/
+bin/
+logs/
+*.exe
+*.deb
+*.db
+*.sqlite
+config.yaml
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+.DS_Store
+BGP Peer 与 Prefix-List 自动化管理平台 — 详细架构与模块设计说明书.md

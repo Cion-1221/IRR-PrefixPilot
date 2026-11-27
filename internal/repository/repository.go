@@ -1,0 +1,1090 @@
+// Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+
+package repository
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"irr-prefixpilot/internal/model"
+	"irr-prefixpilot/pkg/diff"
+
+	"gorm.io/gorm"
+)
+
+// Repository provides unified cross-database data persistence and rolling revision pruning.
+type Repository struct {
+	db *gorm.DB
+}
+
+// New creates a Repository wrapping a GORM DB instance.
+func New(db *gorm.DB) *Repository {
+	return &Repository{db: db}
+}
+
+// DB exposes the underlying GORM handle for transactional operations.
+func (r *Repository) DB() *gorm.DB {
+	return r.db
+}
+
+// --- System Settings ---
+
+func (r *Repository) ListSettings(ctx context.Context) ([]model.SystemSetting, error) {
+	var items []model.SystemSetting
+	err := r.db.WithContext(ctx).Order("setting_key ASC").Find(&items).Error
+	return items, err
+}
+
+func (r *Repository) GetSettingsMap(ctx context.Context) (map[string]string, error) {
+	items, err := r.ListSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(items))
+	for _, it := range items {
+		out[it.SettingKey] = string(it.SettingValue)
+	}
+	return out, nil
+}
+
+func (r *Repository) GetSettingInt(ctx context.Context, key string, fallback int) int {
+	var s model.SystemSetting
+	if err := r.db.WithContext(ctx).Where("setting_key = ?", key).First(&s).Error; err != nil {
+		return fallback
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(s.SettingValue)))
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func (r *Repository) GetSettingBool(ctx context.Context, key string, fallback bool) bool {
+	var s model.SystemSetting
+	if err := r.db.WithContext(ctx).Where("setting_key = ?", key).First(&s).Error; err != nil {
+		return fallback
+	}
+	val := strings.ToLower(strings.TrimSpace(string(s.SettingValue)))
+	if val == "true" || val == "1" {
+		return true
+	}
+	if val == "false" || val == "0" {
+		return false
+	}
+	return fallback
+}
+
+func (r *Repository) UpdateSettings(ctx context.Context, updates map[string]string) error {
+	now := time.Now()
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for k, v := range updates {
+			var existing model.SystemSetting
+			err := tx.Where("setting_key = ?", k).First(&existing).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				if err := tx.Create(&model.SystemSetting{
+					SettingKey:   k,
+					SettingValue: model.LongText(v),
+					UpdatedAt:    now,
+				}).Error; err != nil {
+					return err
+				}
+			} else if err != nil {
+				return err
+			} else {
+				if err := tx.Model(&model.SystemSetting{}).
+					Where("setting_key = ?", k).
+					Updates(map[string]any{
+						"setting_value": model.LongText(v),
+						"updated_at":    now,
+					}).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// --- Routers ---
+
+func (r *Repository) ListRouters(ctx context.Context) ([]model.Router, error) {
+	var list []model.Router
+	if err := r.db.WithContext(ctx).Order("site_code ASC, name ASC").Find(&list).Error; err != nil {
+		return nil, err
+	}
+	for i := range list {
+		list[i].HasCredential = list[i].EncryptedCredential != ""
+	}
+	return list, nil
+}
+
+func (r *Repository) GetRouter(ctx context.Context, id uint64) (*model.Router, error) {
+	var item model.Router
+	if err := r.db.WithContext(ctx).First(&item, id).Error; err != nil {
+		return nil, err
+	}
+	item.HasCredential = item.EncryptedCredential != ""
+	return &item, nil
+}
+
+func (r *Repository) CreateRouter(ctx context.Context, item *model.Router) error {
+	if item.AvailableLSYSJSON == "" {
+		item.AvailableLSYSJSON = "[]"
+	}
+	if item.AvailableVRsJSON == "" {
+		item.AvailableVRsJSON = "[]"
+	}
+	return r.db.WithContext(ctx).Create(item).Error
+}
+
+func (r *Repository) UpdateRouter(ctx context.Context, item *model.Router) error {
+	return r.db.WithContext(ctx).Save(item).Error
+}
+
+func (r *Repository) DeleteRouter(ctx context.Context, id uint64) error {
+	var peerCount int64
+	if err := r.db.WithContext(ctx).Model(&model.Peer{}).Where("router_id = ?", id).Count(&peerCount).Error; err != nil {
+		return err
+	}
+	if peerCount > 0 {
+		return errors.New("cannot delete router while active BGP peers are still bound to it")
+	}
+	return r.db.WithContext(ctx).Delete(&model.Router{}, id).Error
+}
+
+func (r *Repository) UpdateRouterHealth(ctx context.Context, id uint64, seenAt *time.Time, lastErr string) error {
+	updates := map[string]any{
+		"last_error": lastErr,
+		"updated_at": time.Now(),
+	}
+	if seenAt != nil {
+		updates["last_seen_at"] = seenAt
+	}
+	return r.db.WithContext(ctx).Model(&model.Router{}).Where("id = ?", id).Updates(updates).Error
+}
+
+// --- Logical Systems & Routing Instances Dictionaries ---
+
+func (r *Repository) ListLogicalSystems(ctx context.Context) ([]model.LogicalSystem, error) {
+	var list []model.LogicalSystem
+	err := r.db.WithContext(ctx).Order("sort_order ASC, name ASC").Find(&list).Error
+	return list, err
+}
+
+func (r *Repository) CreateLogicalSystem(ctx context.Context, item *model.LogicalSystem) error {
+	item.Name = strings.TrimSpace(item.Name)
+	if item.RouterIDsJSON == "" {
+		item.RouterIDsJSON = "[]"
+	}
+	return r.db.WithContext(ctx).Create(item).Error
+}
+
+func (r *Repository) UpdateLogicalSystem(ctx context.Context, item *model.LogicalSystem) error {
+	item.Name = strings.TrimSpace(item.Name)
+	if item.RouterIDsJSON == "" {
+		item.RouterIDsJSON = "[]"
+	}
+	return r.db.WithContext(ctx).Save(item).Error
+}
+
+func (r *Repository) DeleteLogicalSystem(ctx context.Context, id uint64) error {
+	var ls model.LogicalSystem
+	if err := r.db.WithContext(ctx).First(&ls, id).Error; err != nil {
+		return err
+	}
+	var peerCount int64
+	if err := r.db.WithContext(ctx).Model(&model.Peer{}).Where("logical_system = ?", ls.Name).Count(&peerCount).Error; err != nil {
+		return err
+	}
+	if peerCount > 0 {
+		return errors.New("cannot delete logical-system while active BGP peers reference it")
+	}
+	return r.db.WithContext(ctx).Delete(&model.LogicalSystem{}, id).Error
+}
+
+func (r *Repository) UpsertLogicalSystemFromRouter(ctx context.Context, name string, routerID uint64, desc string) (bool, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false, nil
+	}
+	var existing model.LogicalSystem
+	err := r.db.WithContext(ctx).Where("name = ?", name).First(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		item := model.LogicalSystem{
+			Name:          name,
+			RouterIDsJSON: model.LongText(appendRouterIDJSON("[]", routerID)),
+			Description:   desc,
+			SortOrder:     100,
+			Enabled:       true,
+		}
+		return true, r.db.WithContext(ctx).Create(&item).Error
+	}
+	if err != nil {
+		return false, err
+	}
+	// If existing entry already has [] (All Routers), keep it global; otherwise merge routerID.
+	if strings.TrimSpace(string(existing.RouterIDsJSON)) != "[]" && strings.TrimSpace(string(existing.RouterIDsJSON)) != "" {
+		existing.RouterIDsJSON = model.LongText(appendRouterIDJSON(string(existing.RouterIDsJSON), routerID))
+		return false, r.db.WithContext(ctx).Save(&existing).Error
+	}
+	return false, nil
+}
+
+func (r *Repository) ListRoutingInstances(ctx context.Context) ([]model.RoutingInstance, error) {
+	var list []model.RoutingInstance
+	err := r.db.WithContext(ctx).Order("sort_order ASC, parent_logical_system ASC, name ASC").Find(&list).Error
+	return list, err
+}
+
+func (r *Repository) CreateRoutingInstance(ctx context.Context, item *model.RoutingInstance) error {
+	item.Name = strings.TrimSpace(item.Name)
+	item.ParentLogicalSystem = strings.TrimSpace(item.ParentLogicalSystem)
+	if item.InstanceType == "" {
+		item.InstanceType = "virtual-router"
+	}
+	if item.RouterIDsJSON == "" {
+		item.RouterIDsJSON = "[]"
+	}
+	return r.db.WithContext(ctx).Create(item).Error
+}
+
+func (r *Repository) UpdateRoutingInstance(ctx context.Context, item *model.RoutingInstance) error {
+	item.Name = strings.TrimSpace(item.Name)
+	item.ParentLogicalSystem = strings.TrimSpace(item.ParentLogicalSystem)
+	if item.InstanceType == "" {
+		item.InstanceType = "virtual-router"
+	}
+	if item.RouterIDsJSON == "" {
+		item.RouterIDsJSON = "[]"
+	}
+	return r.db.WithContext(ctx).Save(item).Error
+}
+
+func (r *Repository) DeleteRoutingInstance(ctx context.Context, id uint64) error {
+	var ri model.RoutingInstance
+	if err := r.db.WithContext(ctx).First(&ri, id).Error; err != nil {
+		return err
+	}
+	var peerCount int64
+	if err := r.db.WithContext(ctx).Model(&model.Peer{}).Where("routing_instance = ?", ri.Name).Count(&peerCount).Error; err != nil {
+		return err
+	}
+	if peerCount > 0 {
+		return errors.New("cannot delete routing-instance while active BGP peers reference it")
+	}
+	return r.db.WithContext(ctx).Delete(&model.RoutingInstance{}, id).Error
+}
+
+func (r *Repository) UpsertRoutingInstanceFromRouter(ctx context.Context, name, parentLS, instType string, routerID uint64, desc string) (bool, error) {
+	name = strings.TrimSpace(name)
+	parentLS = strings.TrimSpace(parentLS)
+	if name == "" {
+		return false, nil
+	}
+	if instType == "" {
+		instType = "virtual-router"
+	}
+	var existing model.RoutingInstance
+	err := r.db.WithContext(ctx).Where("parent_logical_system = ? AND name = ?", parentLS, name).First(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		item := model.RoutingInstance{
+			Name:                name,
+			ParentLogicalSystem: parentLS,
+			InstanceType:        instType,
+			RouterIDsJSON:       model.LongText(appendRouterIDJSON("[]", routerID)),
+			Description:         desc,
+			SortOrder:           100,
+			Enabled:             true,
+		}
+		return true, r.db.WithContext(ctx).Create(&item).Error
+	}
+	if err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(string(existing.RouterIDsJSON)) != "[]" && strings.TrimSpace(string(existing.RouterIDsJSON)) != "" {
+		existing.RouterIDsJSON = model.LongText(appendRouterIDJSON(string(existing.RouterIDsJSON), routerID))
+		return false, r.db.WithContext(ctx).Save(&existing).Error
+	}
+	return false, nil
+}
+
+func appendRouterIDJSON(rawJSON string, routerID uint64) string {
+	trimmed := strings.TrimSpace(strings.Trim(rawJSON, "[]"))
+	idStr := strconv.FormatUint(routerID, 10)
+	if trimmed == "" {
+		return "[" + idStr + "]"
+	}
+	parts := strings.Split(trimmed, ",")
+	for _, p := range parts {
+		if strings.TrimSpace(p) == idStr {
+			return "[" + trimmed + "]"
+		}
+	}
+	return "[" + trimmed + "," + idStr + "]"
+}
+
+// --- BGP Communities ---
+
+func (r *Repository) ListCommunities(ctx context.Context) ([]model.BGPCommunity, error) {
+	var list []model.BGPCommunity
+	err := r.db.WithContext(ctx).Order("sort_order ASC, policy_name ASC").Find(&list).Error
+	return list, err
+}
+
+func (r *Repository) GetCommunitiesByIDs(ctx context.Context, ids []uint64) ([]model.BGPCommunity, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var list []model.BGPCommunity
+	err := r.db.WithContext(ctx).Where("id IN ?", ids).Order("sort_order ASC, policy_name ASC").Find(&list).Error
+	return list, err
+}
+
+func (r *Repository) UpsertCommunityByName(ctx context.Context, comm *model.BGPCommunity) (bool, error) {
+	var existing model.BGPCommunity
+	err := r.db.WithContext(ctx).Where("policy_name = ?", comm.PolicyName).First(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return true, r.db.WithContext(ctx).Create(comm).Error
+	}
+	if err != nil {
+		return false, err
+	}
+	if comm.CommunityValue != "" && existing.CommunityValue == "" {
+		existing.CommunityValue = comm.CommunityValue
+		return false, r.db.WithContext(ctx).Save(&existing).Error
+	}
+	return false, nil
+}
+
+func (r *Repository) CreateCommunity(ctx context.Context, item *model.BGPCommunity) error {
+	return r.db.WithContext(ctx).Create(item).Error
+}
+
+func (r *Repository) UpdateCommunity(ctx context.Context, item *model.BGPCommunity) error {
+	return r.db.WithContext(ctx).Save(item).Error
+}
+
+func (r *Repository) DeleteCommunity(ctx context.Context, id uint64) error {
+	return r.db.WithContext(ctx).Delete(&model.BGPCommunity{}, id).Error
+}
+
+// --- Product Profiles ---
+
+func (r *Repository) ListProductProfiles(ctx context.Context) ([]model.ProductProfile, error) {
+	var list []model.ProductProfile
+	err := r.db.WithContext(ctx).Order("code ASC").Find(&list).Error
+	return list, err
+}
+
+func (r *Repository) GetProductProfile(ctx context.Context, id uint64) (*model.ProductProfile, error) {
+	var item model.ProductProfile
+	if err := r.db.WithContext(ctx).First(&item, id).Error; err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func (r *Repository) CreateProductProfile(ctx context.Context, item *model.ProductProfile) error {
+	if item.DefaultCommunityIDsJSON == "" {
+		item.DefaultCommunityIDsJSON = "[]"
+	}
+	return r.db.WithContext(ctx).Create(item).Error
+}
+
+func (r *Repository) UpdateProductProfile(ctx context.Context, item *model.ProductProfile) error {
+	if item.DefaultCommunityIDsJSON == "" {
+		item.DefaultCommunityIDsJSON = "[]"
+	}
+	return r.db.WithContext(ctx).Save(item).Error
+}
+
+func (r *Repository) DeleteProductProfile(ctx context.Context, id uint64) error {
+	return r.db.WithContext(ctx).Delete(&model.ProductProfile{}, id).Error
+}
+
+// --- Customers ---
+
+func (r *Repository) ListCustomers(ctx context.Context) ([]model.Customer, error) {
+	var list []model.Customer
+	err := r.db.WithContext(ctx).Order("customer_code ASC").Find(&list).Error
+	return list, err
+}
+
+func (r *Repository) GetCustomer(ctx context.Context, id uint64) (*model.Customer, error) {
+	var item model.Customer
+	if err := r.db.WithContext(ctx).First(&item, id).Error; err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func (r *Repository) CreateCustomer(ctx context.Context, item *model.Customer) error {
+	if item.ExtraPrefixesV4JSON == "" {
+		item.ExtraPrefixesV4JSON = "[]"
+	}
+	if item.ExtraPrefixesV6JSON == "" {
+		item.ExtraPrefixesV6JSON = "[]"
+	}
+	return r.db.WithContext(ctx).Create(item).Error
+}
+
+func (r *Repository) UpdateCustomer(ctx context.Context, item *model.Customer) error {
+	if item.ExtraPrefixesV4JSON == "" {
+		item.ExtraPrefixesV4JSON = "[]"
+	}
+	if item.ExtraPrefixesV6JSON == "" {
+		item.ExtraPrefixesV6JSON = "[]"
+	}
+	return r.db.WithContext(ctx).Save(item).Error
+}
+
+func (r *Repository) DeleteCustomer(ctx context.Context, id uint64) error {
+	var peerCount int64
+	if err := r.db.WithContext(ctx).Model(&model.Peer{}).Where("customer_id = ?", id).Count(&peerCount).Error; err != nil {
+		return err
+	}
+	if peerCount > 0 {
+		return errors.New("cannot delete customer while active BGP peers exist")
+	}
+	return r.db.WithContext(ctx).Delete(&model.Customer{}, id).Error
+}
+
+// --- Peers ---
+
+type PeerFilter struct {
+	RouterID        uint64
+	CustomerID      uint64
+	LogicalSystem   *string
+	RoutingInstance *string
+	SyncMode        string
+	SyncStatus      string
+}
+
+func (r *Repository) ListPeers(ctx context.Context, f PeerFilter) ([]model.Peer, error) {
+	q := r.db.WithContext(ctx).Model(&model.Peer{})
+	if f.RouterID > 0 {
+		q = q.Where("router_id = ?", f.RouterID)
+	}
+	if f.CustomerID > 0 {
+		q = q.Where("customer_id = ?", f.CustomerID)
+	}
+	if f.LogicalSystem != nil {
+		q = q.Where("logical_system = ?", *f.LogicalSystem)
+	}
+	if f.RoutingInstance != nil {
+		q = q.Where("routing_instance = ?", *f.RoutingInstance)
+	}
+	if f.SyncMode != "" {
+		q = q.Where("sync_mode = ?", f.SyncMode)
+	}
+	if f.SyncStatus != "" {
+		q = q.Where("sync_status = ?", f.SyncStatus)
+	}
+
+	var peers []model.Peer
+	if err := q.Order("id DESC").Find(&peers).Error; err != nil {
+		return nil, err
+	}
+	return r.enrichPeers(ctx, peers)
+}
+
+func (r *Repository) enrichPeers(ctx context.Context, peers []model.Peer) ([]model.Peer, error) {
+	if len(peers) == 0 {
+		return peers, nil
+	}
+	var customers []model.Customer
+	_ = r.db.WithContext(ctx).Find(&customers)
+	custMap := make(map[uint64]model.Customer, len(customers))
+	for _, c := range customers {
+		custMap[c.ID] = c
+	}
+
+	var routers []model.Router
+	_ = r.db.WithContext(ctx).Find(&routers)
+	rtrMap := make(map[uint64]model.Router, len(routers))
+	for _, rt := range routers {
+		rtrMap[rt.ID] = rt
+	}
+
+	for i := range peers {
+		peers[i].HasMD5Key = peers[i].MD5KeyEncrypted != ""
+		if c, ok := custMap[peers[i].CustomerID]; ok {
+			peers[i].CustomerCode = c.CustomerCode
+			peers[i].CustomerName = c.CustomerName
+			peers[i].CustomerASN = c.ASN
+		}
+		if rt, ok := rtrMap[peers[i].RouterID]; ok {
+			peers[i].RouterName = rt.Name
+			peers[i].SiteCode = rt.SiteCode
+		}
+	}
+	return peers, nil
+}
+
+func (r *Repository) GetPeer(ctx context.Context, id uint64) (*model.Peer, error) {
+	var p model.Peer
+	if err := r.db.WithContext(ctx).First(&p, id).Error; err != nil {
+		return nil, err
+	}
+	enriched, err := r.enrichPeers(ctx, []model.Peer{p})
+	if err != nil {
+		return nil, err
+	}
+	return &enriched[0], nil
+}
+
+func (r *Repository) CreatePeer(ctx context.Context, item *model.Peer) error {
+	item.LogicalSystem = strings.TrimSpace(item.LogicalSystem)
+	item.RoutingInstance = strings.TrimSpace(item.RoutingInstance)
+	if item.SelectedCommunitiesJSON == "" {
+		item.SelectedCommunitiesJSON = "[]"
+	}
+	return r.db.WithContext(ctx).Create(item).Error
+}
+
+func (r *Repository) UpdatePeer(ctx context.Context, item *model.Peer) error {
+	item.LogicalSystem = strings.TrimSpace(item.LogicalSystem)
+	item.RoutingInstance = strings.TrimSpace(item.RoutingInstance)
+	if item.SelectedCommunitiesJSON == "" {
+		item.SelectedCommunitiesJSON = "[]"
+	}
+	return r.db.WithContext(ctx).Save(item).Error
+}
+
+func (r *Repository) UpdatePeerSyncStatus(ctx context.Context, id uint64, status string) error {
+	return r.db.WithContext(ctx).Model(&model.Peer{}).Where("id = ?", id).
+		Updates(map[string]any{"sync_status": status, "updated_at": time.Now()}).Error
+}
+
+func (r *Repository) DeletePeer(ctx context.Context, id uint64) error {
+	return r.db.WithContext(ctx).Delete(&model.Peer{}, id).Error
+}
+
+// --- IRR Snapshots & Revisions (Track 1) ---
+
+func (r *Repository) GetIRRSnapshot(ctx context.Context, customerID uint64, af int) (*model.IRRSnapshot, error) {
+	var snap model.IRRSnapshot
+	err := r.db.WithContext(ctx).Where("customer_id = ? AND address_family = ?", customerID, af).First(&snap).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+func (r *Repository) ListCustomerIRRSnapshots(ctx context.Context, customerID uint64) ([]model.IRRSnapshot, error) {
+	var snaps []model.IRRSnapshot
+	err := r.db.WithContext(ctx).Where("customer_id = ?", customerID).Order("address_family ASC").Find(&snaps).Error
+	return snaps, err
+}
+
+// SaveBlockedIRRSnapshot updates fetch_status & error_message WITHOUT overwriting the valid prefix list!
+func (r *Repository) SaveBlockedIRRSnapshot(ctx context.Context, customerID uint64, af int, queryTarget, status, errMsg string) error {
+	now := time.Now()
+	var snap model.IRRSnapshot
+	err := r.db.WithContext(ctx).Where("customer_id = ? AND address_family = ?", customerID, af).First(&snap).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		snap = model.IRRSnapshot{
+			CustomerID:      customerID,
+			AddressFamily:   af,
+			QueryTarget:     queryTarget,
+			FetchStatus:     status,
+			ErrorMessage:    errMsg,
+			LastFetchedAt:   &now,
+		}
+		return r.db.WithContext(ctx).Create(&snap).Error
+	}
+	if err != nil {
+		return err
+	}
+	return r.db.WithContext(ctx).Model(&model.IRRSnapshot{}).Where("id = ?", snap.ID).Updates(map[string]any{
+		"query_target":    queryTarget,
+		"fetch_status":    status,
+		"error_message":   errMsg,
+		"last_fetched_at": &now,
+		"updated_at":      now,
+	}).Error
+}
+
+// SaveValidIRRSnapshot updates irr_snapshots and appends a new IRRRevision whenever ContentSHA256 changes,
+// automatically pruning revisions beyond keepRevisions.
+func (r *Repository) SaveValidIRRSnapshot(
+	ctx context.Context,
+	customerID uint64,
+	af int,
+	queryTarget string,
+	prefixCount int,
+	canonicalText string,
+	sha256Hex string,
+	fetchStatus string,
+	warnMsg string,
+	keepRevisions int,
+) (*model.IRRSnapshot, *model.IRRRevision, bool, error) {
+	now := time.Now()
+	var outSnap model.IRRSnapshot
+	var newRev *model.IRRRevision
+	changed := false
+
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existing model.IRRSnapshot
+		err := tx.Where("customer_id = ? AND address_family = ?", customerID, af).First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			changed = true
+			d := diff.ComputeUnified("prev/empty", "irr/v1", "", canonicalText)
+			outSnap = model.IRRSnapshot{
+				CustomerID:            customerID,
+				AddressFamily:         af,
+				QueryTarget:           queryTarget,
+				PrefixCount:           prefixCount,
+				CanonicalPrefixesText: model.LongText(canonicalText),
+				ContentSHA256:         sha256Hex,
+				LatestVersionNo:       1,
+				FetchStatus:           fetchStatus,
+				ErrorMessage:          warnMsg,
+				LastFetchedAt:         &now,
+			}
+			if err := tx.Create(&outSnap).Error; err != nil {
+				return err
+			}
+			rev := model.IRRRevision{
+				CustomerID:            customerID,
+				AddressFamily:         af,
+				VersionNo:             1,
+				QueryTarget:           queryTarget,
+				PrefixCount:           prefixCount,
+				AddedCount:            d.AddedCount,
+				RemovedCount:          d.RemovedCount,
+				CanonicalPrefixesText: model.LongText(canonicalText),
+				DiffFromPrev:          model.LongText(d.Unified),
+				ContentSHA256:         sha256Hex,
+				CreatedAt:             now,
+			}
+			if err := tx.Create(&rev).Error; err != nil {
+				return err
+			}
+			newRev = &rev
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		if existing.ContentSHA256 == sha256Hex && existing.LatestVersionNo > 0 {
+			existing.QueryTarget = queryTarget
+			existing.FetchStatus = fetchStatus
+			existing.ErrorMessage = warnMsg
+			existing.LastFetchedAt = &now
+			if err := tx.Save(&existing).Error; err != nil {
+				return err
+			}
+			outSnap = existing
+			return nil
+		}
+
+		changed = true
+		nextVer := existing.LatestVersionNo + 1
+		d := diff.ComputeUnified(
+			"irr/v"+strconv.Itoa(existing.LatestVersionNo),
+			"irr/v"+strconv.Itoa(nextVer),
+			string(existing.CanonicalPrefixesText),
+			canonicalText,
+		)
+
+		existing.QueryTarget = queryTarget
+		existing.PrefixCount = prefixCount
+		existing.CanonicalPrefixesText = model.LongText(canonicalText)
+		existing.ContentSHA256 = sha256Hex
+		existing.LatestVersionNo = nextVer
+		existing.FetchStatus = fetchStatus
+		existing.ErrorMessage = warnMsg
+		existing.LastFetchedAt = &now
+		if err := tx.Save(&existing).Error; err != nil {
+			return err
+		}
+		outSnap = existing
+
+		rev := model.IRRRevision{
+			CustomerID:            customerID,
+			AddressFamily:         af,
+			VersionNo:             nextVer,
+			QueryTarget:           queryTarget,
+			PrefixCount:           prefixCount,
+			AddedCount:            d.AddedCount,
+			RemovedCount:          d.RemovedCount,
+			CanonicalPrefixesText: model.LongText(canonicalText),
+			DiffFromPrev:          model.LongText(d.Unified),
+			ContentSHA256:         sha256Hex,
+			CreatedAt:             now,
+		}
+		if err := tx.Create(&rev).Error; err != nil {
+			return err
+		}
+		newRev = &rev
+
+		if keepRevisions > 0 {
+			if err := pruneIRRRevisionsTx(tx, customerID, af, keepRevisions); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return &outSnap, newRev, changed, err
+}
+
+func pruneIRRRevisionsTx(tx *gorm.DB, customerID uint64, af int, keep int) error {
+	var ids []uint64
+	if err := tx.Model(&model.IRRRevision{}).
+		Where("customer_id = ? AND address_family = ?", customerID, af).
+		Order("version_no DESC").
+		Offset(keep).
+		Pluck("id", &ids).Error; err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return tx.Where("id IN ?", ids).Delete(&model.IRRRevision{}).Error
+}
+
+func (r *Repository) ListIRRRevisions(ctx context.Context, customerID uint64, af int) ([]model.IRRRevision, error) {
+	q := r.db.WithContext(ctx).Where("customer_id = ?", customerID)
+	if af == 4 || af == 6 {
+		q = q.Where("address_family = ?", af)
+	}
+	var list []model.IRRRevision
+	err := q.Order("version_no DESC").Find(&list).Error
+	return list, err
+}
+
+func (r *Repository) GetIRRRevisionByVersion(ctx context.Context, customerID uint64, af int, versionNo int) (*model.IRRRevision, error) {
+	var rev model.IRRRevision
+	err := r.db.WithContext(ctx).
+		Where("customer_id = ? AND address_family = ? AND version_no = ?", customerID, af, versionNo).
+		First(&rev).Error
+	if err != nil {
+		return nil, err
+	}
+	return &rev, nil
+}
+
+// --- Router Prefix-List States & Oxidized-Style Revisions (Track 2) ---
+
+func (r *Repository) GetRouterPLState(ctx context.Context, routerID uint64, logicalSystem, plName string) (*model.RouterPLState, error) {
+	logicalSystem = strings.TrimSpace(logicalSystem)
+	var st model.RouterPLState
+	err := r.db.WithContext(ctx).
+		Where("router_id = ? AND logical_system = ? AND prefix_list_name = ?", routerID, logicalSystem, plName).
+		First(&st).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+// SaveRouterPLState updates router_pl_states and archives a new RouterPLRevision if ContentSHA256 changed.
+func (r *Repository) SaveRouterPLState(
+	ctx context.Context,
+	routerID uint64,
+	logicalSystem string,
+	plName string,
+	existsOnRouter bool,
+	prefixCount int,
+	canonicalText string,
+	rawJunosStanza string,
+	sha256Hex string,
+	changeSource string,
+	operator string,
+	keepRevisions int,
+) (*model.RouterPLState, *model.RouterPLRevision, bool, error) {
+	logicalSystem = strings.TrimSpace(logicalSystem)
+	now := time.Now()
+	var outState model.RouterPLState
+	var newRev *model.RouterPLRevision
+	changed := false
+
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existing model.RouterPLState
+		err := tx.Where("router_id = ? AND logical_system = ? AND prefix_list_name = ?", routerID, logicalSystem, plName).
+			First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			outState = model.RouterPLState{
+				RouterID:              routerID,
+				LogicalSystem:         logicalSystem,
+				PrefixListName:        plName,
+				ExistsOnRouter:        existsOnRouter,
+				PrefixCount:           prefixCount,
+				CanonicalPrefixesText: model.LongText(canonicalText),
+				RawJunosStanza:        model.LongText(rawJunosStanza),
+				ContentSHA256:         sha256Hex,
+				LatestVersionNo:       0,
+				LastCollectedAt:       &now,
+			}
+			if existsOnRouter {
+				changed = true
+				outState.LatestVersionNo = 1
+			}
+			if err := tx.Create(&outState).Error; err != nil {
+				return err
+			}
+			if existsOnRouter {
+				d := diff.ComputeUnified("router/none", "router/v1", "", canonicalText)
+				rev := model.RouterPLRevision{
+					RouterID:              routerID,
+					LogicalSystem:         logicalSystem,
+					PrefixListName:        plName,
+					VersionNo:             1,
+					PrefixCount:           prefixCount,
+					AddedCount:            d.AddedCount,
+					RemovedCount:          d.RemovedCount,
+					RawJunosStanza:        model.LongText(rawJunosStanza),
+					CanonicalPrefixesText: model.LongText(canonicalText),
+					ContentSHA256:         sha256Hex,
+					DiffFromPrev:          model.LongText(d.Unified),
+					ChangeSource:          changeSource,
+					Operator:              operator,
+					CreatedAt:             now,
+				}
+				if err := tx.Create(&rev).Error; err != nil {
+					return err
+				}
+				newRev = &rev
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		if existing.ExistsOnRouter == existsOnRouter && existing.ContentSHA256 == sha256Hex {
+			existing.LastCollectedAt = &now
+			if err := tx.Save(&existing).Error; err != nil {
+				return err
+			}
+			outState = existing
+			return nil
+		}
+
+		changed = true
+		nextVer := existing.LatestVersionNo + 1
+		d := diff.ComputeUnified(
+			"router/v"+strconv.Itoa(existing.LatestVersionNo),
+			"router/v"+strconv.Itoa(nextVer),
+			string(existing.CanonicalPrefixesText),
+			canonicalText,
+		)
+
+		existing.ExistsOnRouter = existsOnRouter
+		existing.PrefixCount = prefixCount
+		existing.CanonicalPrefixesText = model.LongText(canonicalText)
+		existing.RawJunosStanza = model.LongText(rawJunosStanza)
+		existing.ContentSHA256 = sha256Hex
+		existing.LatestVersionNo = nextVer
+		existing.LastCollectedAt = &now
+		if err := tx.Save(&existing).Error; err != nil {
+			return err
+		}
+		outState = existing
+
+		rev := model.RouterPLRevision{
+			RouterID:              routerID,
+			LogicalSystem:         logicalSystem,
+			PrefixListName:        plName,
+			VersionNo:             nextVer,
+			PrefixCount:           prefixCount,
+			AddedCount:            d.AddedCount,
+			RemovedCount:          d.RemovedCount,
+			RawJunosStanza:        model.LongText(rawJunosStanza),
+			CanonicalPrefixesText: model.LongText(canonicalText),
+			ContentSHA256:         sha256Hex,
+			DiffFromPrev:          model.LongText(d.Unified),
+			ChangeSource:          changeSource,
+			Operator:              operator,
+			CreatedAt:             now,
+		}
+		if err := tx.Create(&rev).Error; err != nil {
+			return err
+		}
+		newRev = &rev
+
+		if keepRevisions > 0 {
+			if err := pruneRouterPLRevisionsTx(tx, routerID, logicalSystem, plName, keepRevisions); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return &outState, newRev, changed, err
+}
+
+func pruneRouterPLRevisionsTx(tx *gorm.DB, routerID uint64, logicalSystem, plName string, keep int) error {
+	var ids []uint64
+	if err := tx.Model(&model.RouterPLRevision{}).
+		Where("router_id = ? AND logical_system = ? AND prefix_list_name = ?", routerID, logicalSystem, plName).
+		Order("version_no DESC").
+		Offset(keep).
+		Pluck("id", &ids).Error; err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return tx.Where("id IN ?", ids).Delete(&model.RouterPLRevision{}).Error
+}
+
+func (r *Repository) ListRouterPLRevisions(ctx context.Context, routerID uint64, logicalSystem, plName string) ([]model.RouterPLRevision, error) {
+	logicalSystem = strings.TrimSpace(logicalSystem)
+	var list []model.RouterPLRevision
+	err := r.db.WithContext(ctx).
+		Where("router_id = ? AND logical_system = ? AND prefix_list_name = ?", routerID, logicalSystem, plName).
+		Order("version_no DESC").
+		Find(&list).Error
+	return list, err
+}
+
+func (r *Repository) GetRouterPLRevisionByVersion(ctx context.Context, routerID uint64, logicalSystem, plName string, versionNo int) (*model.RouterPLRevision, error) {
+	logicalSystem = strings.TrimSpace(logicalSystem)
+	var rev model.RouterPLRevision
+	err := r.db.WithContext(ctx).
+		Where("router_id = ? AND logical_system = ? AND prefix_list_name = ? AND version_no = ?", routerID, logicalSystem, plName, versionNo).
+		First(&rev).Error
+	if err != nil {
+		return nil, err
+	}
+	return &rev, nil
+}
+
+// --- Sync Tasks, Users & Audit Logs ---
+
+func (r *Repository) UpsertPendingSyncTask(ctx context.Context, task *model.SyncTask) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existing model.SyncTask
+		err := tx.Where("peer_id = ? AND status = ?", task.PeerID, model.TaskStatusPendingApproval).First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return tx.Create(task).Error
+		}
+		if err != nil {
+			return err
+		}
+		if existing.TargetSHA256 == task.TargetSHA256 {
+			existing.ExpectedDiffText = task.ExpectedDiffText
+			existing.AddedCount = task.AddedCount
+			existing.RemovedCount = task.RemovedCount
+			return tx.Save(&existing).Error
+		}
+		// Supersede older pending ticket and insert fresh ticket.
+		if err := tx.Model(&model.SyncTask{}).Where("id = ?", existing.ID).
+			Updates(map[string]any{"status": model.TaskStatusSuperseded, "updated_at": time.Now()}).Error; err != nil {
+			return err
+		}
+		return tx.Create(task).Error
+	})
+}
+
+func (r *Repository) CreateSyncTask(ctx context.Context, task *model.SyncTask) error {
+	return r.db.WithContext(ctx).Create(task).Error
+}
+
+func (r *Repository) UpdateSyncTask(ctx context.Context, task *model.SyncTask) error {
+	return r.db.WithContext(ctx).Save(task).Error
+}
+
+func (r *Repository) GetSyncTask(ctx context.Context, id uint64) (*model.SyncTask, error) {
+	var t model.SyncTask
+	if err := r.db.WithContext(ctx).First(&t, id).Error; err != nil {
+		return nil, err
+	}
+	enriched, err := r.enrichTasks(ctx, []model.SyncTask{t})
+	if err != nil {
+		return nil, err
+	}
+	return &enriched[0], nil
+}
+
+func (r *Repository) ListSyncTasks(ctx context.Context, status string, limit int) ([]model.SyncTask, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	q := r.db.WithContext(ctx).Model(&model.SyncTask{})
+	if status != "" {
+		q = q.Where("status = ?", status)
+	}
+	var list []model.SyncTask
+	if err := q.Order("id DESC").Limit(limit).Find(&list).Error; err != nil {
+		return nil, err
+	}
+	return r.enrichTasks(ctx, list)
+}
+
+func (r *Repository) enrichTasks(ctx context.Context, tasks []model.SyncTask) ([]model.SyncTask, error) {
+	if len(tasks) == 0 {
+		return tasks, nil
+	}
+	var customers []model.Customer
+	_ = r.db.WithContext(ctx).Find(&customers)
+	custMap := make(map[uint64]string, len(customers))
+	for _, c := range customers {
+		custMap[c.ID] = c.CustomerCode
+	}
+	var routers []model.Router
+	_ = r.db.WithContext(ctx).Find(&routers)
+	rtrMap := make(map[uint64]string, len(routers))
+	for _, rt := range routers {
+		rtrMap[rt.ID] = rt.Name
+	}
+	for i := range tasks {
+		tasks[i].CustomerCode = custMap[tasks[i].CustomerID]
+		tasks[i].RouterName = rtrMap[tasks[i].RouterID]
+	}
+	return tasks, nil
+}
+
+func (r *Repository) GetUserByUsername(ctx context.Context, username string) (*model.User, error) {
+	var u model.User
+	if err := r.db.WithContext(ctx).Where("username = ?", username).First(&u).Error; err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (r *Repository) GetUserByID(ctx context.Context, id uint64) (*model.User, error) {
+	var u model.User
+	if err := r.db.WithContext(ctx).First(&u, id).Error; err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (r *Repository) ListUsers(ctx context.Context) ([]model.User, error) {
+	var list []model.User
+	err := r.db.WithContext(ctx).Order("id ASC").Find(&list).Error
+	return list, err
+}
+
+func (r *Repository) CreateUser(ctx context.Context, u *model.User) error {
+	return r.db.WithContext(ctx).Create(u).Error
+}
+
+func (r *Repository) UpdateUser(ctx context.Context, u *model.User) error {
+	return r.db.WithContext(ctx).Save(u).Error
+}
+
+func (r *Repository) CreateAuditLog(ctx context.Context, entry *model.AuditLog) error {
+	return r.db.WithContext(ctx).Create(entry).Error
+}
+
+func (r *Repository) ListAuditLogs(ctx context.Context, limit int) ([]model.AuditLog, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	var list []model.AuditLog
+	err := r.db.WithContext(ctx).Order("id DESC").Limit(limit).Find(&list).Error
+	return list, err
+}

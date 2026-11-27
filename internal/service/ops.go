@@ -1,0 +1,743 @@
+// Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"irr-prefixpilot/internal/irr"
+	"irr-prefixpilot/internal/model"
+	"irr-prefixpilot/internal/repository"
+	"irr-prefixpilot/internal/routerdriver"
+	"irr-prefixpilot/internal/template"
+	"irr-prefixpilot/pkg/diff"
+	"irr-prefixpilot/pkg/iputil"
+)
+
+// TestRouterNetconf tests live SSH NETCONF connectivity and updates router health timestamps.
+func (s *Service) TestRouterNetconf(ctx context.Context, routerID uint64) (string, error) {
+	rtr, err := s.repo.GetRouter(ctx, routerID)
+	if err != nil {
+		return "", err
+	}
+	drv, err := s.getDriver(rtr.Vendor)
+	if err != nil {
+		return "", err
+	}
+	spec, err := s.buildConnSpec(rtr)
+	if err != nil {
+		return "", err
+	}
+	summary, err := drv.TestConnection(ctx, spec)
+	now := time.Now()
+	if err != nil {
+		_ = s.repo.UpdateRouterHealth(ctx, rtr.ID, nil, truncateErr(err))
+		return "", err
+	}
+	_ = s.repo.UpdateRouterHealth(ctx, rtr.ID, &now, "")
+	return summary, nil
+}
+
+// SyncMetadataResult summarizes discovered LSYS, VRs, and imported BGP Communities from a router.
+type SyncMetadataResult struct {
+	LogicalSystems      []string `json:"logical_systems"`
+	RoutingInstances    []string `json:"routing_instances"`
+	CommunitiesScanned  int      `json:"communities_scanned"`
+	CommunitiesImported int      `json:"communities_imported"`
+}
+
+// SyncRouterMetadata scans a router via read-only NETCONF to import available LSYS, VRs, and BGP Communities.
+func (s *Service) SyncRouterMetadata(ctx context.Context, routerID uint64) (*SyncMetadataResult, error) {
+	rtr, err := s.repo.GetRouter(ctx, routerID)
+	if err != nil {
+		return nil, err
+	}
+	drv, err := s.getDriver(rtr.Vendor)
+	if err != nil {
+		return nil, err
+	}
+	spec, err := s.buildConnSpec(rtr)
+	if err != nil {
+		return nil, err
+	}
+	meta, err := drv.DiscoverMetadata(ctx, spec)
+	now := time.Now()
+	if err != nil {
+		_ = s.repo.UpdateRouterHealth(ctx, rtr.ID, nil, truncateErr(err))
+		return nil, err
+	}
+	_ = s.repo.UpdateRouterHealth(ctx, rtr.ID, &now, "")
+
+	mergedLS := mergeStringJSON(string(rtr.AvailableLSYSJSON), meta.LogicalSystems)
+	mergedVR := mergeStringJSON(string(rtr.AvailableVRsJSON), meta.RoutingInstances)
+	lsBytes, _ := json.Marshal(mergedLS)
+	vrBytes, _ := json.Marshal(mergedVR)
+	rtr.AvailableLSYSJSON = model.LongText(lsBytes)
+	rtr.AvailableVRsJSON = model.LongText(vrBytes)
+	if err := s.repo.UpdateRouter(ctx, rtr); err != nil {
+		return nil, err
+	}
+
+	// Sync discovered Logical Systems and Routing Instances into Web dictionaries automatically.
+	for _, lsName := range meta.LogicalSystems {
+		_, _ = s.repo.UpsertLogicalSystemFromRouter(ctx, lsName, rtr.ID, fmt.Sprintf("Discovered from %s", rtr.Name))
+	}
+	if len(meta.DetailedRoutingInstances) > 0 {
+		for _, dri := range meta.DetailedRoutingInstances {
+			_, _ = s.repo.UpsertRoutingInstanceFromRouter(ctx, dri.Name, dri.ParentLogicalSystem, dri.InstanceType, rtr.ID, fmt.Sprintf("Discovered from %s", rtr.Name))
+		}
+	} else {
+		for _, vrName := range meta.RoutingInstances {
+			_, _ = s.repo.UpsertRoutingInstanceFromRouter(ctx, vrName, "", "virtual-router", rtr.ID, fmt.Sprintf("Discovered from %s", rtr.Name))
+		}
+	}
+
+	imported := 0
+	for idx, dc := range meta.Communities {
+		cat := classifyCommunityName(dc.PolicyName)
+		created, err := s.repo.UpsertCommunityByName(ctx, &model.BGPCommunity{
+			PolicyName:     dc.PolicyName,
+			CommunityValue: dc.CommunityValue,
+			Category:       cat,
+			Description:    fmt.Sprintf("Imported from %s", rtr.Name),
+			SortOrder:      100 + idx*10,
+			Enabled:        true,
+		})
+		if err == nil && created {
+			imported++
+		}
+	}
+
+	return &SyncMetadataResult{
+		LogicalSystems:      mergedLS,
+		RoutingInstances:    mergedVR,
+		CommunitiesScanned:  len(meta.Communities),
+		CommunitiesImported: imported,
+	}, nil
+}
+
+func classifyCommunityName(name string) string {
+	u := strings.ToUpper(name)
+	switch {
+	case strings.Contains(u, "RTBH") || strings.Contains(u, "BLACKHOLE"):
+		return model.CommunityCatRTBH
+	case strings.Contains(u, "ADVERT") || strings.Contains(u, "EXPORT"):
+		return model.CommunityCatIPTAdvert
+	case strings.Contains(u, "CUST") || strings.Contains(u, "PREF"):
+		return model.CommunityCatCustomerTag
+	default:
+		return model.CommunityCatOther
+	}
+}
+
+func mergeStringJSON(existingJSON string, incoming []string) []string {
+	var cur []string
+	_ = json.Unmarshal([]byte(existingJSON), &cur)
+	seen := make(map[string]struct{})
+	var out []string
+	for _, s := range append(cur, incoming...) {
+		v := strings.TrimSpace(s)
+		if v == "" {
+			continue
+		}
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	sort.Strings(out)
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+// RefreshCustomerIRR triggers an immediate bgpq4 lookup for a single customer (IPv4 and optionally IPv6).
+func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]irr.FetchOutcome, error) {
+	cust, err := s.repo.GetCustomer(ctx, customerID)
+	if err != nil {
+		return nil, err
+	}
+	settings, _ := s.repo.GetSettingsMap(ctx)
+	keep := parsePositiveInt(settings["irr_keep_revisions"], 30)
+	opts := irr.Options{
+		DefaultSources: settings["irr_default_sources"],
+		Concurrency:    2,
+		TimeoutSec:     parsePositiveInt(settings["irr_cmd_timeout_sec"], 45),
+	}
+
+	afs := []int{4}
+	if strings.TrimSpace(cust.AsSetV6) != "" {
+		afs = append(afs, 6)
+	} else {
+		peers, _ := s.repo.ListPeers(ctx, repository.PeerFilter{CustomerID: cust.ID})
+		for _, p := range peers {
+			if p.AddressFamily == 6 {
+				afs = append(afs, 6)
+				break
+			}
+		}
+	}
+
+	var results []irr.FetchOutcome
+	for _, af := range afs {
+		prevCount := 0
+		if snap, _ := s.repo.GetIRRSnapshot(ctx, cust.ID, af); snap != nil {
+			prevCount = snap.PrefixCount
+		}
+		oc := s.irrEngine.FetchCustomer(ctx, cust, af, prevCount, opts)
+		results = append(results, oc)
+		if oc.BlockedOverwrite {
+			_ = s.repo.SaveBlockedIRRSnapshot(ctx, cust.ID, af, oc.QueryTarget, oc.Status, oc.ErrorMessage)
+		} else {
+			_, _, _, _ = s.repo.SaveValidIRRSnapshot(
+				ctx, cust.ID, af, oc.QueryTarget, oc.PrefixCount, oc.CanonicalText, oc.SHA256, oc.Status, oc.ErrorMessage, keep,
+			)
+		}
+	}
+
+	peers, _ := s.repo.ListPeers(ctx, repository.PeerFilter{CustomerID: cust.ID})
+	for i := range peers {
+		s.recomputeSinglePeerStatus(ctx, &peers[i])
+	}
+	return results, nil
+}
+
+// PeerSpecRequest represents the payload for previewing, creating (including multi-router batch), or updating a BGP Peer.
+type PeerSpecRequest struct {
+	CustomerID         uint64   `json:"customer_id"`
+	RouterID           uint64   `json:"router_id"`
+	RouterIDs          []uint64 `json:"router_ids"` // Supports multi-router dual-homing batch provisioning
+	ProductProfileID   *uint64  `json:"product_profile_id"`
+	LogicalSystem      string   `json:"logical_system"`
+	RoutingInstance    string   `json:"routing_instance"`
+	AddressFamily      int      `json:"address_family"`
+	DestTag            string   `json:"dest_tag"`
+	BGPGroupName       string   `json:"bgp_group_name"`
+	NeighborIP         string   `json:"neighbor_ip"`
+	LocalIPCIDR        string   `json:"local_ip_cidr"`
+	InterfaceName      string   `json:"interface_name"`
+	VLANUnit           int      `json:"vlan_unit"`
+	PrefixListName     string   `json:"prefix_list_name"`
+	PolicyInName       string   `json:"policy_in_name"`
+	PolicyOutName      string   `json:"policy_out_name"`
+	ExportRouteMode    string   `json:"export_route_mode"`
+	BGPPrefixLimit     int      `json:"bgp_prefix_limit"`
+	MD5Key             string   `json:"md5_key"`
+	RTBHCommunityName  string   `json:"rtbh_community_name"`
+	CommunityIDs       []uint64 `json:"community_ids"`
+	SyncMode           string   `json:"sync_mode"`
+	Enabled            *bool    `json:"enabled"`
+	RefreshIRRFirst    bool     `json:"refresh_irr_first"`
+	CustomConfigText   string   `json:"custom_config_text"` // Optional manual override if edited directly
+}
+
+// PeerPreviewResponse returns rendered Junos turn-up config, naming suggestions, and prefix recommendations.
+type PeerPreviewResponse struct {
+	Naming                 template.NamingSuggestions `json:"naming"`
+	RecommendedPrefixLimit int                        `json:"recommended_prefix_limit"`
+	IRRPrefixCount         int                        `json:"irr_prefix_count"`
+	RenderedConfigText     string                     `json:"rendered_config_text"`
+	SelectedCommunities    []model.SelectedCommunityItem `json:"selected_communities"`
+}
+
+// BuildPeerConfig renders a standardized Junos BGP Peer configuration from Web selections and live/cached IRR prefixes.
+func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, routerName string, existingMD5Plain string) (*PeerPreviewResponse, error) {
+	cust, err := s.repo.GetCustomer(ctx, req.CustomerID)
+	if err != nil {
+		return nil, fmt.Errorf("customer not found: %w", err)
+	}
+	af := req.AddressFamily
+	if af != 6 {
+		af = 4
+	}
+
+	if req.RefreshIRRFirst {
+		_, _ = s.RefreshCustomerIRR(ctx, cust.ID)
+	}
+
+	var prof *model.ProductProfile
+	if req.ProductProfileID != nil && *req.ProductProfileID > 0 {
+		prof, _ = s.repo.GetProductProfile(ctx, *req.ProductProfileID)
+	}
+
+	ls := strings.TrimSpace(req.LogicalSystem)
+	vr := strings.TrimSpace(req.RoutingInstance)
+	destTag := strings.TrimSpace(req.DestTag)
+	illegalRFL := "ILLEGAL-ROUTE"
+	lpImport, lpRTBH := 500, 600
+	minLen, maxLen := 8, 24
+	if af == 6 {
+		minLen, maxLen = 16, 48
+	}
+
+	if prof != nil {
+		if destTag == "" {
+			destTag = prof.DestTag
+		}
+		if prof.IllegalRFLName != "" {
+			illegalRFL = prof.IllegalRFLName
+		}
+		if prof.LocalPrefImport > 0 {
+			lpImport = prof.LocalPrefImport
+		}
+		if prof.LocalPrefRTBH > 0 {
+			lpRTBH = prof.LocalPrefRTBH
+		}
+		if af == 4 {
+			minLen, maxLen = prof.AllowLenV4Min, prof.AllowLenV4Max
+		} else {
+			minLen, maxLen = prof.AllowLenV6Min, prof.AllowLenV6Max
+		}
+	}
+
+	comms, _ := s.repo.GetCommunitiesByIDs(ctx, req.CommunityIDs)
+	selectedItems := make([]model.SelectedCommunityItem, 0, len(comms))
+	for _, c := range comms {
+		selectedItems = append(selectedItems, model.SelectedCommunityItem{
+			ID:             c.ID,
+			PolicyName:     c.PolicyName,
+			CommunityValue: c.CommunityValue,
+			Category:       c.Category,
+			SortOrder:      c.SortOrder,
+		})
+	}
+
+	var prefixes []string
+	if snap, _ := s.repo.GetIRRSnapshot(ctx, cust.ID, af); snap != nil && snap.PrefixCount > 0 {
+		prefixes = iputil.SplitCanonicalLines(string(snap.CanonicalPrefixesText))
+	}
+
+	naming := template.SuggestNames(cust.CustomerCode, cust.ASN, ls, vr, af)
+	recLimit := template.RecommendedPrefixLimit(len(prefixes))
+	limit := req.BGPPrefixLimit
+	if limit <= 0 {
+		limit = recLimit
+	}
+
+	md5Plain := strings.TrimSpace(req.MD5Key)
+	if md5Plain == "" {
+		md5Plain = existingMD5Plain
+	}
+
+	rendered := template.RenderJunosPeerConfig(template.RenderInput{
+		Customer:            *cust,
+		RouterName:          routerName,
+		LogicalSystem:       ls,
+		RoutingInstance:     vr,
+		AddressFamily:       af,
+		DestTag:             destTag,
+		BGPGroupName:        req.BGPGroupName,
+		NeighborIP:          req.NeighborIP,
+		LocalIPCIDR:         req.LocalIPCIDR,
+		InterfaceName:       req.InterfaceName,
+		VLANUnit:            req.VLANUnit,
+		PrefixListName:      req.PrefixListName,
+		PolicyInName:        req.PolicyInName,
+		PolicyOutName:       req.PolicyOutName,
+		ExportRouteMode:     nonEmptyVal(req.ExportRouteMode, "full"),
+		BGPPrefixLimit:      limit,
+		MD5Plaintext:        md5Plain,
+		RTBHCommunityName:   nonEmptyVal(req.RTBHCommunityName, "COMM-RTBH-ALL"),
+		SelectedCommunities: selectedItems,
+		IllegalRFLName:      illegalRFL,
+		LocalPrefImport:     lpImport,
+		LocalPrefRTBH:       lpRTBH,
+		AllowLenMin:         minLen,
+		AllowLenMax:         maxLen,
+		Prefixes:            prefixes,
+	})
+
+	return &PeerPreviewResponse{
+		Naming:                 naming,
+		RecommendedPrefixLimit: recLimit,
+		IRRPrefixCount:         len(prefixes),
+		RenderedConfigText:     rendered,
+		SelectedCommunities:    selectedItems,
+	}, nil
+}
+
+// CreatePeers provisions one or multiple BGP Peers (supporting multi-router selection) and archives their full BGP configs.
+func (s *Service) CreatePeers(ctx context.Context, req PeerSpecRequest) ([]model.Peer, error) {
+	targetRouters := req.RouterIDs
+	if len(targetRouters) == 0 && req.RouterID > 0 {
+		targetRouters = []uint64{req.RouterID}
+	}
+	if len(targetRouters) == 0 {
+		return nil, errors.New("at least one target router_id is required")
+	}
+	if strings.TrimSpace(req.NeighborIP) == "" {
+		return nil, errors.New("neighbor_ip is required")
+	}
+
+	if req.RefreshIRRFirst {
+		_, _ = s.RefreshCustomerIRR(ctx, req.CustomerID)
+		req.RefreshIRRFirst = false
+	}
+
+	af := req.AddressFamily
+	if af != 6 {
+		af = 4
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	syncMode := validateSyncMode(req.SyncMode)
+
+	var encMD5 string
+	if strings.TrimSpace(req.MD5Key) != "" {
+		var err error
+		encMD5, err = s.cipher.Encrypt(strings.TrimSpace(req.MD5Key))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var created []model.Peer
+	for _, rtrID := range targetRouters {
+		rtr, err := s.repo.GetRouter(ctx, rtrID)
+		if err != nil {
+			return nil, fmt.Errorf("router %d not found: %w", rtrID, err)
+		}
+		preview, err := s.BuildPeerConfig(ctx, req, rtr.Name, "")
+		if err != nil {
+			return nil, err
+		}
+
+		commJSON, _ := json.Marshal(preview.SelectedCommunities)
+		cfgText := preview.RenderedConfigText
+		if strings.TrimSpace(req.CustomConfigText) != "" && len(targetRouters) == 1 {
+			cfgText = req.CustomConfigText
+		}
+
+		limit := req.BGPPrefixLimit
+		if limit <= 0 {
+			limit = preview.RecommendedPrefixLimit
+		}
+
+		peer := model.Peer{
+			CustomerID:              req.CustomerID,
+			RouterID:                rtr.ID,
+			ProductProfileID:        req.ProductProfileID,
+			LogicalSystem:           strings.TrimSpace(req.LogicalSystem),
+			RoutingInstance:         strings.TrimSpace(req.RoutingInstance),
+			AddressFamily:           af,
+			BGPGroupName:            nonEmptyVal(req.BGPGroupName, preview.Naming.BGPGroupName),
+			NeighborIP:              strings.TrimSpace(req.NeighborIP),
+			LocalIPCIDR:             strings.TrimSpace(req.LocalIPCIDR),
+			InterfaceName:           strings.TrimSpace(req.InterfaceName),
+			VLANUnit:                req.VLANUnit,
+			PrefixListName:          nonEmptyVal(req.PrefixListName, preview.Naming.PrefixListName),
+			PolicyInName:            nonEmptyVal(req.PolicyInName, preview.Naming.PolicyInName),
+			PolicyOutName:           nonEmptyVal(req.PolicyOutName, preview.Naming.PolicyOutName),
+			ExportRouteMode:         nonEmptyVal(req.ExportRouteMode, "full"),
+			BGPPrefixLimit:          limit,
+			MD5KeyEncrypted:         encMD5,
+			RTBHCommunityName:       nonEmptyVal(req.RTBHCommunityName, "COMM-RTBH-ALL"),
+			SelectedCommunitiesJSON: model.LongText(commJSON),
+			SavedBGPConfigText:      model.LongText(cfgText),
+			SyncMode:                syncMode,
+			SyncStatus:              model.SyncStatusUnknown,
+			Enabled:                 enabled,
+		}
+		if err := s.repo.CreatePeer(ctx, &peer); err != nil {
+			return nil, err
+		}
+		s.recomputeSinglePeerStatus(ctx, &peer)
+		fullPeer, _ := s.repo.GetPeer(ctx, peer.ID)
+		if fullPeer != nil {
+			created = append(created, *fullPeer)
+		} else {
+			created = append(created, peer)
+		}
+	}
+	return created, nil
+}
+
+// UpdatePeer updates an existing BGP Peer and re-renders its archived Junos BGP configuration.
+func (s *Service) UpdatePeer(ctx context.Context, peerID uint64, req PeerSpecRequest) (*model.Peer, error) {
+	existing, err := s.repo.GetPeer(ctx, peerID)
+	if err != nil {
+		return nil, err
+	}
+	if req.RouterID == 0 {
+		req.RouterID = existing.RouterID
+	}
+	if req.CustomerID == 0 {
+		req.CustomerID = existing.CustomerID
+	}
+	rtr, err := s.repo.GetRouter(ctx, req.RouterID)
+	if err != nil {
+		return nil, err
+	}
+
+	existingMD5 := ""
+	if existing.MD5KeyEncrypted != "" {
+		existingMD5, _ = s.cipher.Decrypt(existing.MD5KeyEncrypted)
+	}
+
+	preview, err := s.BuildPeerConfig(ctx, req, rtr.Name, existingMD5)
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(req.MD5Key) != "" {
+		enc, err := s.cipher.Encrypt(strings.TrimSpace(req.MD5Key))
+		if err != nil {
+			return nil, err
+		}
+		existing.MD5KeyEncrypted = enc
+	}
+
+	commJSON, _ := json.Marshal(preview.SelectedCommunities)
+	cfgText := preview.RenderedConfigText
+	if strings.TrimSpace(req.CustomConfigText) != "" {
+		cfgText = req.CustomConfigText
+	}
+
+	existing.RouterID = rtr.ID
+	existing.ProductProfileID = req.ProductProfileID
+	existing.LogicalSystem = strings.TrimSpace(req.LogicalSystem)
+	existing.RoutingInstance = strings.TrimSpace(req.RoutingInstance)
+	if req.AddressFamily == 4 || req.AddressFamily == 6 {
+		existing.AddressFamily = req.AddressFamily
+	}
+	existing.BGPGroupName = nonEmptyVal(req.BGPGroupName, preview.Naming.BGPGroupName)
+	if strings.TrimSpace(req.NeighborIP) != "" {
+		existing.NeighborIP = strings.TrimSpace(req.NeighborIP)
+	}
+	existing.LocalIPCIDR = strings.TrimSpace(req.LocalIPCIDR)
+	existing.InterfaceName = strings.TrimSpace(req.InterfaceName)
+	existing.VLANUnit = req.VLANUnit
+	existing.PrefixListName = nonEmptyVal(req.PrefixListName, preview.Naming.PrefixListName)
+	existing.PolicyInName = nonEmptyVal(req.PolicyInName, preview.Naming.PolicyInName)
+	existing.PolicyOutName = nonEmptyVal(req.PolicyOutName, preview.Naming.PolicyOutName)
+	existing.ExportRouteMode = nonEmptyVal(req.ExportRouteMode, existing.ExportRouteMode)
+	if req.BGPPrefixLimit > 0 {
+		existing.BGPPrefixLimit = req.BGPPrefixLimit
+	}
+	existing.RTBHCommunityName = nonEmptyVal(req.RTBHCommunityName, existing.RTBHCommunityName)
+	existing.SelectedCommunitiesJSON = model.LongText(commJSON)
+	existing.SavedBGPConfigText = model.LongText(cfgText)
+	if req.SyncMode != "" {
+		existing.SyncMode = validateSyncMode(req.SyncMode)
+	}
+	if req.Enabled != nil {
+		existing.Enabled = *req.Enabled
+	}
+
+	if err := s.repo.UpdatePeer(ctx, existing); err != nil {
+		return nil, err
+	}
+	s.recomputeSinglePeerStatus(ctx, existing)
+	return s.repo.GetPeer(ctx, existing.ID)
+}
+
+// LiveDiffPayload provides both canonical prefix text and Junos stanza text for Monaco DiffEditor.
+type LiveDiffPayload struct {
+	Peer                  model.Peer `json:"peer"`
+	RouterExists          bool       `json:"router_exists"`
+	RouterPrefixCount     int        `json:"router_prefix_count"`
+	RouterSHA256          string     `json:"router_sha256"`
+	RouterCanonicalText   string     `json:"router_canonical_text"`
+	RouterJunosStanza     string     `json:"router_junos_stanza"`
+	RouterLastCollectedAt *time.Time `json:"router_last_collected_at"`
+	IRRPrefixCount        int        `json:"irr_prefix_count"`
+	IRRSHA256             string     `json:"irr_sha256"`
+	IRRCanonicalText      string     `json:"irr_canonical_text"`
+	IRRJunosStanza        string     `json:"irr_junos_stanza"`
+	IRRFetchStatus        string     `json:"irr_fetch_status"`
+	IRRLastFetchedAt      *time.Time `json:"irr_last_fetched_at"`
+	AddedCount            int        `json:"added_count"`
+	RemovedCount          int        `json:"removed_count"`
+	HasChanges            bool       `json:"has_changes"`
+	UnifiedDiff           string     `json:"unified_diff"`
+	PendingTaskID         *uint64    `json:"pending_task_id"`
+}
+
+// GetPeerLiveDiff computes the live side-by-side and unified diff between target Router state and latest bgpq4 IRR state.
+func (s *Service) GetPeerLiveDiff(ctx context.Context, peerID uint64) (*LiveDiffPayload, error) {
+	peer, err := s.repo.GetPeer(ctx, peerID)
+	if err != nil {
+		return nil, err
+	}
+	snap, _ := s.repo.GetIRRSnapshot(ctx, peer.CustomerID, peer.AddressFamily)
+	rtrState, _ := s.repo.GetRouterPLState(ctx, peer.RouterID, peer.LogicalSystem, peer.PrefixListName)
+
+	out := &LiveDiffPayload{Peer: *peer}
+	if rtrState != nil {
+		out.RouterExists = rtrState.ExistsOnRouter
+		out.RouterPrefixCount = rtrState.PrefixCount
+		out.RouterSHA256 = rtrState.ContentSHA256
+		out.RouterCanonicalText = string(rtrState.CanonicalPrefixesText)
+		out.RouterJunosStanza = string(rtrState.RawJunosStanza)
+		out.RouterLastCollectedAt = rtrState.LastCollectedAt
+	}
+	if snap != nil {
+		out.IRRPrefixCount = snap.PrefixCount
+		out.IRRSHA256 = snap.ContentSHA256
+		out.IRRCanonicalText = string(snap.CanonicalPrefixesText)
+		out.IRRFetchStatus = snap.FetchStatus
+		out.IRRLastFetchedAt = snap.LastFetchedAt
+		irrLines := iputil.SplitCanonicalLines(out.IRRCanonicalText)
+		out.IRRJunosStanza = iputil.RenderJunosPrefixListStanza(peer.LogicalSystem, peer.PrefixListName, irrLines)
+	}
+
+	d := diff.ComputeUnified("router/"+peer.PrefixListName, "irr/"+peer.PrefixListName, out.RouterCanonicalText, out.IRRCanonicalText)
+	out.AddedCount = d.AddedCount
+	out.RemovedCount = d.RemovedCount
+	out.HasChanges = d.HasChanges
+	out.UnifiedDiff = d.Unified
+
+	pendingTasks, _ := s.repo.ListSyncTasks(ctx, model.TaskStatusPendingApproval, 200)
+	for _, t := range pendingTasks {
+		if t.PeerID == peer.ID {
+			id := t.ID
+			out.PendingTaskID = &id
+			break
+		}
+	}
+	return out, nil
+}
+
+// PushPeerNow immediately deploys the latest valid bgpq4 prefix-list for a single Peer via NETCONF.
+func (s *Service) PushPeerNow(ctx context.Context, peerID uint64, operator string) (*routerdriver.PushReceipt, error) {
+	peer, err := s.repo.GetPeer(ctx, peerID)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := s.repo.GetIRRSnapshot(ctx, peer.CustomerID, peer.AddressFamily)
+	if err != nil || snap == nil || snap.PrefixCount == 0 {
+		return nil, errors.New("no valid non-empty bgpq4 IRR snapshot available for this customer")
+	}
+	return s.deploySinglePeerPrefixes(ctx, peer, string(snap.CanonicalPrefixesText), snap.ContentSHA256, model.ChangeSourceManualApprove, operator)
+}
+
+// RollbackPeerToVersion rolls a Peer's router prefix-list back to a historical RouterPLRevision version via NETCONF.
+func (s *Service) RollbackPeerToVersion(ctx context.Context, peerID uint64, versionNo int, operator string) (*routerdriver.PushReceipt, error) {
+	peer, err := s.repo.GetPeer(ctx, peerID)
+	if err != nil {
+		return nil, err
+	}
+	rev, err := s.repo.GetRouterPLRevisionByVersion(ctx, peer.RouterID, peer.LogicalSystem, peer.PrefixListName, versionNo)
+	if err != nil {
+		return nil, fmt.Errorf("historical router revision v%d not found: %w", versionNo, err)
+	}
+	if rev.PrefixCount == 0 {
+		return nil, errors.New("cannot roll back to an empty prefix-list revision")
+	}
+	return s.deploySinglePeerPrefixes(ctx, peer, string(rev.CanonicalPrefixesText), rev.ContentSHA256, model.ChangeSourceRollback, operator)
+}
+
+func (s *Service) deploySinglePeerPrefixes(
+	ctx context.Context,
+	peer *model.Peer,
+	canonicalText string,
+	sha256Hex string,
+	changeSource string,
+	operator string,
+) (*routerdriver.PushReceipt, error) {
+	rtr, err := s.repo.GetRouter(ctx, peer.RouterID)
+	if err != nil {
+		return nil, err
+	}
+	cust, _ := s.repo.GetCustomer(ctx, peer.CustomerID)
+	drv, err := s.getDriver(rtr.Vendor)
+	if err != nil {
+		return nil, err
+	}
+	spec, err := s.buildConnSpec(rtr)
+	if err != nil {
+		return nil, err
+	}
+
+	pfxs := iputil.SplitCanonicalLines(canonicalText)
+	maxLines := s.repo.GetSettingInt(ctx, "router_max_lines_per_commit", 20000)
+	rtrKeep := s.repo.GetSettingInt(ctx, "router_keep_revisions", 30)
+
+	oldState, _ := s.repo.GetRouterPLState(ctx, rtr.ID, peer.LogicalSystem, peer.PrefixListName)
+	oldCanonical := ""
+	if oldState != nil {
+		oldCanonical = string(oldState.CanonicalPrefixesText)
+	}
+	d := diff.ComputeUnified("router/"+peer.PrefixListName, "target/"+peer.PrefixListName, oldCanonical, canonicalText)
+
+	receipt, pushErr := drv.PushPrefixListBatch(ctx, spec, []routerdriver.PrefixListUpdateItem{
+		{LogicalSystem: peer.LogicalSystem, PrefixListName: peer.PrefixListName, Prefixes: pfxs},
+	}, maxLines, fmt.Sprintf("irr-prefixpilot %s by %s", changeSource, operator))
+
+	now := time.Now()
+	task := &model.SyncTask{
+		PeerID:             peer.ID,
+		CustomerID:         peer.CustomerID,
+		RouterID:           rtr.ID,
+		LogicalSystem:      peer.LogicalSystem,
+		PrefixListName:     peer.PrefixListName,
+		AddressFamily:      peer.AddressFamily,
+		TriggerType:        "manual",
+		SyncMode:           changeSource,
+		TargetPrefixesText: model.LongText(canonicalText),
+		TargetSHA256:       sha256Hex,
+		ExpectedDiffText:   model.LongText(d.Unified),
+		AddedCount:         d.AddedCount,
+		RemovedCount:       d.RemovedCount,
+		ApprovedBy:         operator,
+		ApprovedAt:         &now,
+	}
+
+	traceID := newTraceID()
+	if pushErr != nil {
+		task.Status = model.TaskStatusFailed
+		task.ErrorMessage = truncateErr(pushErr)
+		_ = s.repo.CreateSyncTask(ctx, task)
+		_ = s.repo.UpdatePeerSyncStatus(ctx, peer.ID, model.SyncStatusError)
+		if cust != nil {
+			s.logPeerEvent(traceID, *peer, *cust, *rtr, changeSource+"_failed", pushErr.Error())
+		}
+		return nil, pushErr
+	}
+
+	_ = s.repo.UpdateRouterHealth(ctx, rtr.ID, &now, "")
+	task.Status = model.TaskStatusSucceeded
+	task.CommitDurationMs = receipt.DurationMs
+	task.CommitReceipt = model.LongText(receipt.CommitLog)
+	_ = s.repo.CreateSyncTask(ctx, task)
+
+	stanza := iputil.RenderJunosPrefixListStanza(peer.LogicalSystem, peer.PrefixListName, pfxs)
+	_, _, _, _ = s.repo.SaveRouterPLState(
+		ctx, rtr.ID, peer.LogicalSystem, peer.PrefixListName,
+		true, len(pfxs), canonicalText, stanza, sha256Hex,
+		changeSource, operator, rtrKeep,
+	)
+	s.recomputeSinglePeerStatus(ctx, peer)
+	if cust != nil {
+		s.logPeerEvent(traceID, *peer, *cust, *rtr, changeSource+"_succeeded",
+			fmt.Sprintf("operator=%s committed %d prefixes in %d ms", operator, len(pfxs), receipt.DurationMs))
+	}
+	return receipt, nil
+}
+
+func validateSyncMode(m string) string {
+	switch strings.TrimSpace(m) {
+	case model.SyncModeManualApprove:
+		return model.SyncModeManualApprove
+	case model.SyncModeAutoApply:
+		return model.SyncModeAutoApply
+	default:
+		return model.SyncModeObserveOnly
+	}
+}
+
+func nonEmptyVal(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(s)
+}

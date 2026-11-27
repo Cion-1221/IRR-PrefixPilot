@@ -1,0 +1,40 @@
+# // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+name: "irr-prefixpilot"
+arch: "amd64"
+platform: "linux"
+version: "1.1.0"
+section: "net"
+priority: "optional"
+maintainer: "Alan <alan.xiao@cionsiu.com>"
+description: |
+  IRR PrefixPilot — Carrier-Grade BGP Peer & Prefix-List Automation Platform
+  Pure IRR (bgpq4) driven prefix-list lifecycle automation, hardened Junos BGP
+  turn-up template vault, dual-track Oxidized-style revision history, and
+  zero-impact NETCONF synchronization across Global, VR, and LSYS contexts.
+vendor: "CION"
+license: "MIT"
+
+depends:
+  - bgpq4
+
+contents:
+  - src: ./dist/irr-prefixpilot
+    dst: /usr/bin/irr-prefixpilot
+    file_info:
+      mode: 0755
+
+  - src: ./deploy/config.example.yaml
+    dst: /etc/irr-prefixpilot/config.yaml
+    type: config|noreplace
+    file_info:
+      mode: 0640
+
+  - src: ./deploy/irr-prefixpilot.service
+    dst: /lib/systemd/system/irr-prefixpilot.service
+    file_info:
+      mode: 0644
+
+  - dst: /var/log/irr-prefixpilot
+    type: dir
+    file_info:
+      mode: 0750

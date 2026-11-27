@@ -1,0 +1,31 @@
+# // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+# IRR PrefixPilot — Minimal Bootstrap Configuration
+# All dynamic operational parameters (Cron schedules, routers, communities, retention policies)
+# are managed hot in the database via the Web UI without restarting the binary.
+# Every field below can also be overridden via IPP_* environment variables.
+
+server:
+  listen: "0.0.0.0:8080"
+  read_timeout_sec: 30
+  write_timeout_sec: 60
+
+database:
+  # Supported values: postgres | mysql | mariadb | sqlite
+  driver: "postgres"
+  # PostgreSQL example:
+  dsn: "host=127.0.0.1 port=5432 user=ipp password=secret dbname=irr_prefixpilot sslmode=disable TimeZone=Asia/Hong_Kong"
+  # MySQL 8.0+ / MariaDB 10.6+ example:
+  # dsn: "ipp:secret@tcp(127.0.0.1:3306)/irr_prefixpilot?charset=utf8mb4&parseTime=True&loc=Asia%2FHong_Kong"
+  max_open_conns: 25
+  max_idle_conns: 10
+
+security:
+  # 32-byte raw secret or 64-char hex string used for AES-256-GCM encryption of router SSH keys and BGP MD5 keys
+  master_key: "change-me-to-32-byte-secret-key!"
+  jwt_secret: "change-me-to-jwt-signing-secret!"
+  jwt_expire_hours: 24
+
+runtime:
+  bgpq4_path: "/usr/bin/bgpq4"
+  log_dir: "/var/log/irr-prefixpilot"
+  also_stdout: true

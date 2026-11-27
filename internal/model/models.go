@@ -1,0 +1,413 @@
+// Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+
+package model
+
+import (
+	"database/sql/driver"
+	"fmt"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
+)
+
+// LongText maps to LONGTEXT on MySQL/MariaDB (up to 4GB, preventing 64KB truncation on 10K+ prefixes)
+// and unlimited TEXT on PostgreSQL and SQLite.
+type LongText string
+
+// GormDataType returns the generic GORM data type name.
+func (LongText) GormDataType() string {
+	return "longtext"
+}
+
+// GormDBDataType returns dialect-specific SQL column types for cross-database compatibility.
+func (LongText) GormDBDataType(db *gorm.DB, _ *schema.Field) string {
+	switch db.Dialector.Name() {
+	case "mysql":
+		return "LONGTEXT"
+	case "postgres", "sqlite":
+		return "TEXT"
+	default:
+		return "TEXT"
+	}
+}
+
+// Value implements driver.Valuer so LongText serializes cleanly as a standard SQL string.
+func (lt LongText) Value() (driver.Value, error) {
+	return string(lt), nil
+}
+
+// Scan implements sql.Scanner for reading TEXT/LONGTEXT columns across drivers.
+func (lt *LongText) Scan(value any) error {
+	if value == nil {
+		*lt = ""
+		return nil
+	}
+	switch v := value.(type) {
+	case string:
+		*lt = LongText(v)
+	case []byte:
+		*lt = LongText(string(v))
+	default:
+		*lt = LongText(fmt.Sprintf("%v", v))
+	}
+	return nil
+}
+
+// Domain enumerations
+const (
+	SyncModeObserveOnly   = "observe_only"
+	SyncModeManualApprove = "manual_approve"
+	SyncModeAutoApply     = "auto_apply"
+
+	SyncStatusUnknown         = "unknown"
+	SyncStatusInSync          = "in_sync"
+	SyncStatusDrifted         = "drifted"
+	SyncStatusPendingApproval = "pending_approval"
+	SyncStatusError           = "error"
+
+	FetchStatusOK                 = "ok"
+	FetchStatusEmptyBlocked       = "empty_blocked"
+	FetchStatusExceedLimitBlocked = "exceed_limit_blocked"
+	FetchStatusDropGuardBlocked   = "drop_guard_blocked"
+	FetchStatusCmdError           = "cmd_error"
+
+	CommunityCatIPTAdvert   = "ipt_advert"
+	CommunityCatCustomerTag = "customer_tag"
+	CommunityCatRTBH        = "rtbh"
+	CommunityCatOther       = "other"
+
+	ChangeSourceAutoApply        = "auto_apply"
+	ChangeSourceManualApprove    = "manual_approve"
+	ChangeSourceRollback         = "rollback"
+	ChangeSourceExternalCLIDrift = "external_cli_drift"
+
+	TaskStatusPendingApproval = "pending_approval"
+	TaskStatusRunning         = "running"
+	TaskStatusSucceeded       = "succeeded"
+	TaskStatusFailed          = "failed"
+	TaskStatusSuperseded      = "superseded"
+	TaskStatusRejected        = "rejected"
+
+	RoleAdmin    = "admin"
+	RoleOperator = "operator"
+	RoleViewer   = "viewer"
+)
+
+// SystemSetting stores hot-reloadable system parameters managed via the Web UI.
+type SystemSetting struct {
+	SettingKey   string    `gorm:"column:setting_key;size:64;primaryKey" json:"setting_key"`
+	SettingValue LongText  `gorm:"column:setting_value;not null" json:"setting_value"`
+	Description  string    `gorm:"column:description;size:256;not null;default:''" json:"description"`
+	UpdatedAt    time.Time `gorm:"column:updated_at;not null" json:"updated_at"`
+}
+
+func (SystemSetting) TableName() string { return "system_settings" }
+
+// Router defines border router assets managed dynamically via the Web UI.
+type Router struct {
+	ID                  uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	Name                string     `gorm:"size:128;uniqueIndex;not null" json:"name"`
+	SiteCode            string     `gorm:"size:64;not null;default:''" json:"site_code"`
+	IPTSummary          string     `gorm:"size:256;not null;default:''" json:"ipt_summary"`
+	Vendor              string     `gorm:"size:32;not null;default:'junos'" json:"vendor"`
+	Host                string     `gorm:"size:128;not null" json:"host"`
+	NetconfPort         int        `gorm:"not null;default:830" json:"netconf_port"`
+	Username            string     `gorm:"size:64;not null" json:"username"`
+	AuthType            string     `gorm:"size:16;not null;default:'ssh_key'" json:"auth_type"` // ssh_key | password
+	EncryptedCredential LongText   `gorm:"not null" json:"-"`
+	HasCredential       bool       `gorm:"-" json:"has_credential"`
+	AvailableLSYSJSON   LongText   `gorm:"column:available_lsys_json;not null" json:"available_lsys_json"`
+	AvailableVRsJSON    LongText   `gorm:"column:available_vrs_json;not null" json:"available_vrs_json"`
+	CommitSync          bool       `gorm:"not null;default:true" json:"commit_sync"`
+	CommitTimeoutSec    int        `gorm:"not null;default:150" json:"commit_timeout_sec"`
+	Enabled             bool       `gorm:"not null;default:true" json:"enabled"`
+	LastSeenAt          *time.Time `gorm:"index" json:"last_seen_at"`
+	LastError           string     `gorm:"size:512;not null;default:''" json:"last_error"`
+	CreatedAt           time.Time  `gorm:"not null" json:"created_at"`
+	UpdatedAt           time.Time  `gorm:"not null" json:"updated_at"`
+}
+
+func (Router) TableName() string { return "routers" }
+
+// LogicalSystem defines Web-managed Junos logical-systems selectable across Routers, Profiles, and Peers.
+type LogicalSystem struct {
+	ID            uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	Name          string    `gorm:"size:128;uniqueIndex;not null" json:"name"`
+	RouterIDsJSON LongText  `gorm:"column:router_ids_json;not null" json:"router_ids_json"` // [] = All Routers
+	Description   string    `gorm:"size:256;not null;default:''" json:"description"`
+	SortOrder     int       `gorm:"not null;default:100" json:"sort_order"`
+	Enabled       bool      `gorm:"not null;default:true" json:"enabled"`
+	CreatedAt     time.Time `gorm:"not null" json:"created_at"`
+	UpdatedAt     time.Time `gorm:"not null" json:"updated_at"`
+}
+
+func (LogicalSystem) TableName() string { return "logical_systems" }
+
+// RoutingInstance defines Web-managed Junos routing-instances (VR / VRF) selectable across Routers, Profiles, and Peers.
+type RoutingInstance struct {
+	ID                  uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	Name                string    `gorm:"size:128;uniqueIndex:uk_ri_lsys_name,priority:2;not null" json:"name"`
+	ParentLogicalSystem string    `gorm:"size:128;not null;default:'';uniqueIndex:uk_ri_lsys_name,priority:1" json:"parent_logical_system"` // "" = Global
+	InstanceType        string    `gorm:"size:32;not null;default:'virtual-router'" json:"instance_type"`                                    // virtual-router | vrf | forwarding
+	RouterIDsJSON       LongText  `gorm:"column:router_ids_json;not null" json:"router_ids_json"`                                            // [] = All Routers
+	Description         string    `gorm:"size:256;not null;default:''" json:"description"`
+	SortOrder           int       `gorm:"not null;default:100" json:"sort_order"`
+	Enabled             bool      `gorm:"not null;default:true" json:"enabled"`
+	CreatedAt           time.Time `gorm:"not null" json:"created_at"`
+	UpdatedAt           time.Time `gorm:"not null" json:"updated_at"`
+}
+
+func (RoutingInstance) TableName() string { return "routing_instances" }
+
+// BGPCommunity defines Web-managed BGP communities for point-and-click Peer template assembly.
+type BGPCommunity struct {
+	ID              uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	PolicyName      string    `gorm:"size:128;uniqueIndex;not null" json:"policy_name"`
+	CommunityValue  string    `gorm:"size:128;not null;default:''" json:"community_value"`
+	Category        string    `gorm:"size:32;index;not null;default:'ipt_advert'" json:"category"`
+	ApplicableScope string    `gorm:"size:128;not null;default:''" json:"applicable_scope"`
+	Description     string    `gorm:"size:256;not null;default:''" json:"description"`
+	SortOrder       int       `gorm:"not null;default:100" json:"sort_order"`
+	Enabled         bool      `gorm:"not null;default:true" json:"enabled"`
+	CreatedAt       time.Time `gorm:"not null" json:"created_at"`
+	UpdatedAt       time.Time `gorm:"not null" json:"updated_at"`
+}
+
+func (BGPCommunity) TableName() string { return "bgp_communities" }
+
+// ProductProfile defines router-agnostic IPT product line presets reusable across routers.
+type ProductProfile struct {
+	ID                      uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	Code                    string    `gorm:"size:64;uniqueIndex;not null" json:"code"`
+	DisplayName             string    `gorm:"size:128;not null" json:"display_name"`
+	DefaultLogicalSystem    string    `gorm:"size:128;not null;default:''" json:"default_logical_system"`
+	DefaultRoutingInstance  string    `gorm:"size:128;not null;default:''" json:"default_routing_instance"`
+	DestTag                 string    `gorm:"size:64;not null;default:''" json:"dest_tag"`
+	DefaultCommunityIDsJSON LongText  `gorm:"column:default_community_ids_json;not null" json:"default_community_ids_json"`
+	RTBHCommunityID         *uint64   `gorm:"column:rtbh_community_id" json:"rtbh_community_id"`
+	IllegalRFLName          string    `gorm:"size:64;not null;default:'ILLEGAL-ROUTE'" json:"illegal_rfl_name"`
+	LocalPrefImport         int       `gorm:"not null;default:500" json:"local_pref_import"`
+	LocalPrefRTBH           int       `gorm:"not null;default:600" json:"local_pref_rtbh"`
+	AllowLenV4Min           int       `gorm:"not null;default:8" json:"allow_len_v4_min"`
+	AllowLenV4Max           int       `gorm:"not null;default:24" json:"allow_len_v4_max"`
+	AllowLenV6Min           int       `gorm:"not null;default:16" json:"allow_len_v6_min"`
+	AllowLenV6Max           int       `gorm:"not null;default:48" json:"allow_len_v6_max"`
+	CreatedAt               time.Time `gorm:"not null" json:"created_at"`
+	UpdatedAt               time.Time `gorm:"not null" json:"updated_at"`
+}
+
+func (ProductProfile) TableName() string { return "product_profiles" }
+
+// Customer defines downstream BGP customer identity and IRR query policies.
+type Customer struct {
+	ID                  uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	CustomerCode        string    `gorm:"size:64;uniqueIndex;not null" json:"customer_code"`
+	CustomerName        string    `gorm:"size:128;not null" json:"customer_name"`
+	ASN                 uint32    `gorm:"index;not null" json:"asn"`
+	AsSetV4             string    `gorm:"size:128;not null;default:''" json:"as_set_v4"`
+	AsSetV6             string    `gorm:"size:128;not null;default:''" json:"as_set_v6"`
+	IRRSources          string    `gorm:"size:256;not null;default:''" json:"irr_sources"`
+	AggregateEnabled    bool      `gorm:"not null;default:false" json:"aggregate_enabled"`
+	MaxPrefixesV4       int       `gorm:"not null;default:2000" json:"max_prefixes_v4"`
+	MaxPrefixesV6       int       `gorm:"not null;default:2000" json:"max_prefixes_v6"`
+	DropGuardPct        int       `gorm:"not null;default:80" json:"drop_guard_pct"`
+	ExtraPrefixesV4JSON LongText  `gorm:"column:extra_prefixes_v4_json;not null" json:"extra_prefixes_v4_json"`
+	ExtraPrefixesV6JSON LongText  `gorm:"column:extra_prefixes_v6_json;not null" json:"extra_prefixes_v6_json"`
+	Enabled             bool      `gorm:"not null;default:true" json:"enabled"`
+	Remark              string    `gorm:"size:512;not null;default:''" json:"remark"`
+	CreatedAt           time.Time `gorm:"not null" json:"created_at"`
+	UpdatedAt           time.Time `gorm:"not null" json:"updated_at"`
+}
+
+func (Customer) TableName() string { return "customers" }
+
+// SelectedCommunityItem represents a snapshot of a selected BGP community stored on a Peer.
+type SelectedCommunityItem struct {
+	ID             uint64 `json:"id"`
+	PolicyName     string `json:"policy_name"`
+	CommunityValue string `json:"community_value"`
+	Category       string `json:"category"`
+	SortOrder      int    `json:"sort_order"`
+}
+
+// Peer represents a 1-to-many customer BGP session bound to a specific Router, LSYS, and VR,
+// along with its permanently archived Junos BGP turn-up configuration.
+type Peer struct {
+	ID                      uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	CustomerID              uint64    `gorm:"index;not null" json:"customer_id"`
+	RouterID                uint64    `gorm:"index:idx_peer_router_lsys_pl,priority:1;not null" json:"router_id"`
+	ProductProfileID        *uint64   `gorm:"index" json:"product_profile_id"`
+	LogicalSystem           string    `gorm:"size:128;not null;default:'';index:idx_peer_router_lsys_pl,priority:2" json:"logical_system"`
+	RoutingInstance         string    `gorm:"size:128;not null;default:''" json:"routing_instance"`
+	AddressFamily           int       `gorm:"not null;default:4" json:"address_family"` // 4 or 6
+	BGPGroupName            string    `gorm:"size:128;not null" json:"bgp_group_name"`
+	NeighborIP              string    `gorm:"size:64;not null" json:"neighbor_ip"`
+	LocalIPCIDR             string    `gorm:"size:64;not null;default:''" json:"local_ip_cidr"`
+	InterfaceName           string    `gorm:"size:64;not null;default:''" json:"interface_name"`
+	VLANUnit                int       `gorm:"not null;default:0" json:"vlan_unit"`
+	PrefixListName          string    `gorm:"size:160;not null;index:idx_peer_router_lsys_pl,priority:3" json:"prefix_list_name"`
+	PolicyInName            string    `gorm:"size:160;not null" json:"policy_in_name"`
+	PolicyOutName           string    `gorm:"size:160;not null" json:"policy_out_name"`
+	ExportRouteMode         string    `gorm:"size:32;not null;default:'full'" json:"export_route_mode"` // full | default_only | full_and_default
+	BGPPrefixLimit          int       `gorm:"not null;default:100" json:"bgp_prefix_limit"`
+	MD5KeyEncrypted         string    `gorm:"size:512;not null;default:''" json:"-"`
+	HasMD5Key               bool      `gorm:"-" json:"has_md5_key"`
+	RTBHCommunityName       string    `gorm:"size:128;not null;default:'COMM-RTBH-ALL'" json:"rtbh_community_name"`
+	SelectedCommunitiesJSON LongText  `gorm:"column:selected_communities_json;not null" json:"selected_communities_json"`
+	SavedBGPConfigText      LongText  `gorm:"column:saved_bgp_config_text;not null" json:"saved_bgp_config_text"`
+	SyncMode                string    `gorm:"size:32;not null;default:'observe_only'" json:"sync_mode"`
+	SyncStatus              string    `gorm:"size:32;not null;default:'unknown'" json:"sync_status"`
+	Enabled                 bool      `gorm:"not null;default:true" json:"enabled"`
+	CreatedAt               time.Time `gorm:"not null" json:"created_at"`
+	UpdatedAt               time.Time `gorm:"not null" json:"updated_at"`
+
+	// Joined display helpers (non-persisted)
+	CustomerCode string `gorm:"-" json:"customer_code,omitempty"`
+	CustomerName string `gorm:"-" json:"customer_name,omitempty"`
+	CustomerASN  uint32 `gorm:"-" json:"customer_asn,omitempty"`
+	RouterName   string `gorm:"-" json:"router_name,omitempty"`
+	SiteCode     string `gorm:"-" json:"site_code,omitempty"`
+}
+
+func (Peer) TableName() string { return "peers" }
+
+// IRRSnapshot stores the latest bgpq4 prefix set per customer and address family.
+type IRRSnapshot struct {
+	ID                    uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	CustomerID            uint64     `gorm:"uniqueIndex:uk_irr_snap_cust_af,priority:1;not null" json:"customer_id"`
+	AddressFamily         int        `gorm:"uniqueIndex:uk_irr_snap_cust_af,priority:2;not null" json:"address_family"`
+	QueryTarget           string     `gorm:"size:128;not null;default:''" json:"query_target"`
+	PrefixCount           int        `gorm:"not null;default:0" json:"prefix_count"`
+	CanonicalPrefixesText LongText   `gorm:"not null" json:"canonical_prefixes_text"`
+	ContentSHA256         string     `gorm:"size:64;not null;default:''" json:"content_sha256"`
+	LatestVersionNo       int        `gorm:"not null;default:0" json:"latest_version_no"`
+	FetchStatus           string     `gorm:"size:32;not null;default:'ok'" json:"fetch_status"`
+	ErrorMessage          string     `gorm:"size:512;not null;default:''" json:"error_message"`
+	LastFetchedAt         *time.Time `json:"last_fetched_at"`
+	CreatedAt             time.Time  `gorm:"not null" json:"created_at"`
+	UpdatedAt             time.Time  `gorm:"not null" json:"updated_at"`
+}
+
+func (IRRSnapshot) TableName() string { return "irr_snapshots" }
+
+// IRRRevision archives historical bgpq4 generation snapshots (retaining latest N revisions).
+type IRRRevision struct {
+	ID                    uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	CustomerID            uint64    `gorm:"index:idx_irr_rev_cust_af_ver,priority:1;not null" json:"customer_id"`
+	AddressFamily         int       `gorm:"index:idx_irr_rev_cust_af_ver,priority:2;not null" json:"address_family"`
+	VersionNo             int       `gorm:"index:idx_irr_rev_cust_af_ver,priority:3;not null" json:"version_no"`
+	QueryTarget           string    `gorm:"size:128;not null;default:''" json:"query_target"`
+	PrefixCount           int       `gorm:"not null;default:0" json:"prefix_count"`
+	AddedCount            int       `gorm:"not null;default:0" json:"added_count"`
+	RemovedCount          int       `gorm:"not null;default:0" json:"removed_count"`
+	CanonicalPrefixesText LongText  `gorm:"not null" json:"canonical_prefixes_text"`
+	DiffFromPrev          LongText  `gorm:"not null" json:"diff_from_prev"`
+	ContentSHA256         string    `gorm:"size:64;not null;default:''" json:"content_sha256"`
+	CreatedAt             time.Time `gorm:"not null" json:"created_at"`
+}
+
+func (IRRRevision) TableName() string { return "irr_revisions" }
+
+// RouterPLState stores the live collected prefix-list state on a target router.
+// Note: LogicalSystem uses NOT NULL DEFAULT '' (never NULL) to guarantee cross-DB unique index integrity.
+type RouterPLState struct {
+	ID                    uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	RouterID              uint64     `gorm:"uniqueIndex:uk_rtr_pl_state,priority:1;not null" json:"router_id"`
+	LogicalSystem         string     `gorm:"size:128;not null;default:'';uniqueIndex:uk_rtr_pl_state,priority:2" json:"logical_system"`
+	PrefixListName        string     `gorm:"size:160;not null;uniqueIndex:uk_rtr_pl_state,priority:3" json:"prefix_list_name"`
+	ExistsOnRouter        bool       `gorm:"not null;default:false" json:"exists_on_router"`
+	PrefixCount           int        `gorm:"not null;default:0" json:"prefix_count"`
+	CanonicalPrefixesText LongText   `gorm:"not null" json:"canonical_prefixes_text"`
+	RawJunosStanza        LongText   `gorm:"not null" json:"raw_junos_stanza"`
+	ContentSHA256         string     `gorm:"size:64;not null;default:''" json:"content_sha256"`
+	LatestVersionNo       int        `gorm:"not null;default:0" json:"latest_version_no"`
+	LastCollectedAt       *time.Time `json:"last_collected_at"`
+	CreatedAt             time.Time  `gorm:"not null" json:"created_at"`
+	UpdatedAt             time.Time  `gorm:"not null" json:"updated_at"`
+}
+
+func (RouterPLState) TableName() string { return "router_pl_states" }
+
+// RouterPLRevision archives Oxidized-style historical router prefix-list configurations.
+type RouterPLRevision struct {
+	ID                    uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	RouterID              uint64    `gorm:"index:idx_rtr_pl_rev,priority:1;not null" json:"router_id"`
+	LogicalSystem         string    `gorm:"size:128;not null;default:'';index:idx_rtr_pl_rev,priority:2" json:"logical_system"`
+	PrefixListName        string    `gorm:"size:160;not null;index:idx_rtr_pl_rev,priority:3" json:"prefix_list_name"`
+	VersionNo             int       `gorm:"index:idx_rtr_pl_rev,priority:4;not null" json:"version_no"`
+	PrefixCount           int       `gorm:"not null;default:0" json:"prefix_count"`
+	AddedCount            int       `gorm:"not null;default:0" json:"added_count"`
+	RemovedCount          int       `gorm:"not null;default:0" json:"removed_count"`
+	RawJunosStanza        LongText  `gorm:"not null" json:"raw_junos_stanza"`
+	CanonicalPrefixesText LongText  `gorm:"not null" json:"canonical_prefixes_text"`
+	ContentSHA256         string    `gorm:"size:64;not null;default:''" json:"content_sha256"`
+	DiffFromPrev          LongText  `gorm:"not null" json:"diff_from_prev"`
+	ChangeSource          string    `gorm:"size:32;not null;default:'external_cli_drift'" json:"change_source"`
+	Operator              string    `gorm:"size:64;not null;default:'system'" json:"operator"`
+	CreatedAt             time.Time `gorm:"not null" json:"created_at"`
+}
+
+func (RouterPLRevision) TableName() string { return "router_pl_revisions" }
+
+// SyncTask tracks manual approval tickets and NETCONF execution receipts per Peer.
+type SyncTask struct {
+	ID                  uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	PeerID              uint64     `gorm:"index;not null" json:"peer_id"`
+	CustomerID          uint64     `gorm:"index;not null" json:"customer_id"`
+	RouterID            uint64     `gorm:"index;not null" json:"router_id"`
+	LogicalSystem       string     `gorm:"size:128;not null;default:''" json:"logical_system"`
+	PrefixListName      string     `gorm:"size:160;not null" json:"prefix_list_name"`
+	AddressFamily       int        `gorm:"not null;default:4" json:"address_family"`
+	TriggerType         string     `gorm:"size:32;not null;default:'scheduled'" json:"trigger_type"`
+	SyncMode            string     `gorm:"size:32;not null;default:'manual_approve'" json:"sync_mode"`
+	Status              string     `gorm:"size:32;index;not null;default:'pending_approval'" json:"status"`
+	TargetIRRRevisionID *uint64    `json:"target_irr_revision_id"`
+	TargetPrefixesText  LongText   `gorm:"not null" json:"target_prefixes_text"`
+	TargetSHA256        string     `gorm:"size:64;not null;default:''" json:"target_sha256"`
+	ExpectedDiffText    LongText   `gorm:"not null" json:"expected_diff_text"`
+	AddedCount          int        `gorm:"not null;default:0" json:"added_count"`
+	RemovedCount        int        `gorm:"not null;default:0" json:"removed_count"`
+	ApprovedBy          string     `gorm:"size:64;not null;default:''" json:"approved_by"`
+	ApprovedAt          *time.Time `json:"approved_at"`
+	CommitDurationMs    int64      `gorm:"not null;default:0" json:"commit_duration_ms"`
+	CommitReceipt       LongText   `gorm:"not null" json:"commit_receipt"`
+	ErrorMessage        string     `gorm:"size:512;not null;default:''" json:"error_message"`
+	CreatedAt           time.Time  `gorm:"not null" json:"created_at"`
+	UpdatedAt           time.Time  `gorm:"not null" json:"updated_at"`
+
+	// Display fields
+	CustomerCode string `gorm:"-" json:"customer_code,omitempty"`
+	RouterName   string `gorm:"-" json:"router_name,omitempty"`
+}
+
+func (SyncTask) TableName() string { return "sync_tasks" }
+
+// User manages RBAC login accounts (admin, operator, viewer).
+type User struct {
+	ID           uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	Username     string     `gorm:"size:64;uniqueIndex;not null" json:"username"`
+	PasswordHash string     `gorm:"size:256;not null" json:"-"`
+	Role         string     `gorm:"size:32;not null;default:'operator'" json:"role"`
+	Enabled      bool       `gorm:"not null;default:true" json:"enabled"`
+	LastLoginAt  *time.Time `json:"last_login_at"`
+	CreatedAt    time.Time  `gorm:"not null" json:"created_at"`
+	UpdatedAt    time.Time  `gorm:"not null" json:"updated_at"`
+}
+
+func (User) TableName() string { return "users" }
+
+// AuditLog records all mutating Web API operations for security traceability.
+type AuditLog struct {
+	ID         uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	Username   string    `gorm:"size:64;index;not null" json:"username"`
+	Role       string    `gorm:"size:32;not null;default:''" json:"role"`
+	Action     string    `gorm:"size:128;index;not null" json:"action"`
+	TargetType string    `gorm:"size:64;not null;default:''" json:"target_type"`
+	TargetID   string    `gorm:"size:128;not null;default:''" json:"target_id"`
+	ClientIP   string    `gorm:"size:64;not null;default:''" json:"client_ip"`
+	Detail     LongText  `gorm:"not null" json:"detail"`
+	CreatedAt  time.Time `gorm:"index;not null" json:"created_at"`
+}
+
+func (AuditLog) TableName() string { return "audit_logs" }

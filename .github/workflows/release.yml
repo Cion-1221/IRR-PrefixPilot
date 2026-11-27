@@ -1,0 +1,104 @@
+# // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Static Binaries, .deb Package, and Publish GitHub Release
+    runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Vue 3 + Monaco Web UI
+        working-directory: ./web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache-dependency-path: go.sum
+
+      - name: Run Go test suite
+        run: |
+          CGO_ENABLED=0 go test -v ./...
+
+      - name: Build static binaries and Debian package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/irr-prefixpilot ./cmd/irr-prefixpilot
+          cp dist/irr-prefixpilot dist/irr-prefixpilot-linux-amd64
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/irr-prefixpilot-linux-arm64 ./cmd/irr-prefixpilot
+
+          sed "s/^version: .*/version: \"${VERSION}\"/" deploy/nfpm.yaml > dist/nfpm.release.yaml
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.2
+          $(go env GOPATH)/bin/nfpm pkg -f dist/nfpm.release.yaml -p deb -t dist/
+          rm -f dist/irr-prefixpilot dist/nfpm.release.yaml
+          cp deploy/config.example.yaml dist/config.example.yaml
+          cd dist && sha256sum * > SHA256SUMS.txt
+
+      - name: Generate Release Changelog
+        run: |
+          echo "CHANGELOG_TEXT<<EOF" >> $GITHUB_ENV
+          if git describe --tags --abbrev=0 HEAD^ >/dev/null 2>&1; then
+            LAST_TAG=$(git describe --tags --abbrev=0 HEAD^)
+            git log ${LAST_TAG}..HEAD --oneline --pretty=format:"* %s (%h)" >> $GITHUB_ENV
+          else
+            git log -n 15 --oneline --pretty=format:"* %s (%h)" >> $GITHUB_ENV
+          fi
+          echo "" >> $GITHUB_ENV
+          echo "EOF" >> $GITHUB_ENV
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: false
+          files: |
+            dist/irr-prefixpilot-linux-amd64
+            dist/irr-prefixpilot-linux-arm64
+            dist/*.deb
+            dist/config.example.yaml
+            dist/SHA256SUMS.txt
+          body: |
+            ## Deployment Artifacts
+
+            | File | Description |
+            | :--- | :--- |
+            | `irr-prefixpilot_*_amd64.deb` | Debian 13+ / Ubuntu 24.04+ `.deb` package (auto-installs `bgpq4` & registers `systemd` service) |
+            | `irr-prefixpilot-linux-amd64` | Standalone zero-dependency static binary (Linux x86_64, embedded Web UI) |
+            | `irr-prefixpilot-linux-arm64` | Standalone zero-dependency static binary (Linux ARM64, embedded Web UI) |
+            | `config.example.yaml` | Bootstrap configuration template (`/etc/irr-prefixpilot/config.yaml`) |
+            | `SHA256SUMS.txt` | SHA-256 checksums for all release artifacts |
+
+            **Default Initial Login:** `admin` / `Admin@2026` *(Change immediately after first sign-in)*
+
+            Full documentation: [README.md](https://github.com/${{ github.repository }}/blob/main/README.md) | [README_ZH.md](https://github.com/${{ github.repository }}/blob/main/README_ZH.md)
+
+            ---
+            ## Changelog
+            ${{ env.CHANGELOG_TEXT }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

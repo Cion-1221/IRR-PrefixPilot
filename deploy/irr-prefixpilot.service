@@ -1,0 +1,24 @@
+# // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+[Unit]
+Description=IRR PrefixPilot - BGP Peer & Prefix-List Automation Platform
+After=network-online.target postgresql.service mysql.service mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=prefixpilot
+Group=prefixpilot
+ExecStart=/usr/bin/irr-prefixpilot -config /etc/irr-prefixpilot/config.yaml
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65535
+
+# Debian 13 (Trixie) / Ubuntu 24.04 LTS+ systemd security sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/irr-prefixpilot
+ReadOnlyPaths=/etc/irr-prefixpilot
+
+[Install]
+WantedBy=multi-user.target

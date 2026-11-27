@@ -1,0 +1,1543 @@
+// Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+
+package api
+
+import (
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"irr-prefixpilot/internal/config"
+	"irr-prefixpilot/internal/model"
+	"irr-prefixpilot/internal/repository"
+	"irr-prefixpilot/internal/scheduler"
+	"irr-prefixpilot/internal/service"
+	"irr-prefixpilot/pkg/crypto"
+	"irr-prefixpilot/pkg/diff"
+
+	"github.com/gin-gonic/gin"
+)
+
+// Server wires all RESTful `/api/v1` endpoints and serves the embedded Vue 3 SPA.
+type Server struct {
+	cfg    *config.Config
+	svc    *service.Service
+	cipher *crypto.Cipher
+	engine *gin.Engine
+}
+
+// NewServer constructs the Gin HTTP router with RBAC middleware, audit logging, and embedded SPA fallback.
+func NewServer(cfg *config.Config, svc *service.Service, cipher *crypto.Cipher, webDistFS fs.FS) *Server {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(AccessAndAuditMiddleware(svc.Repo(), svc.Logs()))
+
+	s := &Server{
+		cfg:    cfg,
+		svc:    svc,
+		cipher: cipher,
+		engine: r,
+	}
+
+	r.GET("/api/health", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "irr-prefixpilot"})
+	})
+
+	v1 := r.Group("/api/v1")
+	v1.POST("/auth/login", s.handleLogin)
+
+	authed := v1.Group("")
+	authed.Use(AuthMiddleware(cfg.Security.JWTSecret))
+	{
+		// Auth & Profile
+		authed.GET("/auth/me", s.handleMe)
+		authed.PUT("/auth/password", s.handleChangePassword)
+
+		// Dashboard Overview
+		authed.GET("/dashboard", s.handleDashboard)
+
+		// Read-only resources accessible to viewer, operator, and admin
+		authed.GET("/settings", s.handleGetSettings)
+		authed.POST("/settings/cron-preview", s.handleCronPreview)
+
+		authed.GET("/routers", s.handleListRouters)
+		authed.GET("/logical-systems", s.handleListLogicalSystems)
+		authed.GET("/routing-instances", s.handleListRoutingInstances)
+		authed.GET("/communities", s.handleListCommunities)
+		authed.GET("/product-profiles", s.handleListProductProfiles)
+
+		authed.GET("/customers", s.handleListCustomers)
+		authed.GET("/customers/:id/irr-revisions", s.handleListIRRRevisions)
+		authed.GET("/customers/:id/irr-diff", s.handleGetIRRDiff)
+
+		authed.GET("/peers", s.handleListPeers)
+		authed.GET("/peers/:id", s.handleGetPeer)
+		authed.GET("/peers/:id/bgp-config", s.handleGetPeerBGPConfig)
+		authed.GET("/peers/:id/live-diff", s.handleGetPeerLiveDiff)
+		authed.GET("/peers/:id/router-revisions", s.handleListRouterRevisions)
+		authed.GET("/peers/:id/router-diff", s.handleGetRouterDiff)
+		authed.GET("/peers/:id/logs", s.handleGetPeerLogs)
+
+		authed.GET("/tasks/pending", s.handleListPendingTasks)
+		authed.GET("/tasks", s.handleListTasks)
+		authed.GET("/logs", s.handleQueryLogs)
+		authed.GET("/audit-logs", s.handleListAuditLogs)
+
+		// Operator + Admin write endpoints
+		opWrite := authed.Group("")
+		opWrite.Use(RequireRoles(model.RoleAdmin, model.RoleOperator))
+		{
+			opWrite.POST("/routers/:id/test-netconf", s.handleTestRouterNetconf)
+			opWrite.POST("/routers/:id/sync-metadata", s.handleSyncRouterMetadata)
+			opWrite.POST("/routers/:id/collect", s.handleCollectRouter)
+
+			opWrite.POST("/logical-systems", s.handleCreateLogicalSystem)
+			opWrite.PUT("/logical-systems/:id", s.handleUpdateLogicalSystem)
+			opWrite.DELETE("/logical-systems/:id", s.handleDeleteLogicalSystem)
+
+			opWrite.POST("/routing-instances", s.handleCreateRoutingInstance)
+			opWrite.PUT("/routing-instances/:id", s.handleUpdateRoutingInstance)
+			opWrite.DELETE("/routing-instances/:id", s.handleDeleteRoutingInstance)
+
+			opWrite.POST("/communities", s.handleCreateCommunity)
+			opWrite.PUT("/communities/:id", s.handleUpdateCommunity)
+			opWrite.DELETE("/communities/:id", s.handleDeleteCommunity)
+
+			opWrite.POST("/product-profiles", s.handleCreateProductProfile)
+			opWrite.PUT("/product-profiles/:id", s.handleUpdateProductProfile)
+			opWrite.DELETE("/product-profiles/:id", s.handleDeleteProductProfile)
+
+			opWrite.POST("/customers", s.handleCreateCustomer)
+			opWrite.PUT("/customers/:id", s.handleUpdateCustomer)
+			opWrite.DELETE("/customers/:id", s.handleDeleteCustomer)
+			opWrite.POST("/customers/:id/refresh-irr", s.handleRefreshCustomerIRR)
+
+			opWrite.POST("/peers/preview-config", s.handlePreviewPeerConfig)
+			opWrite.POST("/peers", s.handleCreatePeers)
+			opWrite.PUT("/peers/:id", s.handleUpdatePeer)
+			opWrite.DELETE("/peers/:id", s.handleDeletePeer)
+			opWrite.POST("/peers/:id/push-now", s.handlePushPeerNow)
+			opWrite.POST("/peers/:id/rollback/:version_no", s.handleRollbackPeer)
+
+			opWrite.POST("/tasks/:id/approve", s.handleApproveTask)
+			opWrite.POST("/tasks/:id/reject", s.handleRejectTask)
+			opWrite.POST("/tasks/batch-approve", s.handleBatchApproveTasks)
+			opWrite.POST("/scheduler/trigger-all", s.handleTriggerAll)
+		}
+
+		// Admin-only infrastructure & system settings endpoints
+		adminOnly := authed.Group("")
+		adminOnly.Use(RequireRoles(model.RoleAdmin))
+		{
+			adminOnly.PUT("/settings", s.handleUpdateSettings)
+			adminOnly.POST("/routers", s.handleCreateRouter)
+			adminOnly.PUT("/routers/:id", s.handleUpdateRouter)
+			adminOnly.DELETE("/routers/:id", s.handleDeleteRouter)
+
+			adminOnly.GET("/users", s.handleListUsers)
+			adminOnly.POST("/users", s.handleCreateUser)
+			adminOnly.PUT("/users/:id", s.handleUpdateUser)
+		}
+	}
+
+	if webDistFS != nil {
+		s.mountEmbeddedSPA(webDistFS)
+	}
+	return s
+}
+
+// Engine returns the underlying Gin HTTP handler.
+func (s *Server) Engine() http.Handler {
+	return s.engine
+}
+
+func (s *Server) mountEmbeddedSPA(webDistFS fs.FS) {
+	httpFS := http.FS(webDistFS)
+	indexBytes, _ := fs.ReadFile(webDistFS, "index.html")
+
+	s.engine.NoRoute(func(c *gin.Context) {
+		p := c.Request.URL.Path
+		if strings.HasPrefix(p, "/api/") {
+			c.JSON(http.StatusNotFound, gin.H{"error": "API endpoint not found"})
+			return
+		}
+		cleanPath := strings.TrimPrefix(p, "/")
+		if cleanPath != "" {
+			if f, err := webDistFS.Open(cleanPath); err == nil {
+				_ = f.Close()
+				c.FileFromFS(cleanPath, httpFS)
+				return
+			}
+		}
+		if len(indexBytes) > 0 {
+			c.Data(http.StatusOK, "text/html; charset=utf-8", indexBytes)
+			return
+		}
+		c.String(http.StatusOK, "IRR PrefixPilot API is running.")
+	})
+}
+
+// --- Auth & Users ---
+
+func (s *Server) handleLogin(c *gin.Context) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid login payload"})
+		return
+	}
+	user, err := s.svc.Repo().GetUserByUsername(c.Request.Context(), strings.TrimSpace(req.Username))
+	if err != nil || !user.Enabled || !crypto.CheckPassword(user.PasswordHash, req.Password) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid username or password"})
+		return
+	}
+
+	now := time.Now()
+	user.LastLoginAt = &now
+	_ = s.svc.Repo().UpdateUser(c.Request.Context(), user)
+
+	token, exp, err := crypto.GenerateJWT(s.cfg.Security.JWTSecret, s.cfg.Security.JWTExpireHours, user.ID, user.Username, user.Role)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue JWT"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"token":      token,
+		"expires_at": exp,
+		"user":       user,
+	})
+}
+
+func (s *Server) handleMe(c *gin.Context) {
+	claims := GetClaims(c)
+	user, err := s.svc.Repo().GetUserByID(c.Request.Context(), claims.UserID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
+	c.JSON(http.StatusOK, user)
+}
+
+func (s *Server) handleChangePassword(c *gin.Context) {
+	claims := GetClaims(c)
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.NewPassword) < 8 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "new_password must be at least 8 characters"})
+		return
+	}
+	user, err := s.svc.Repo().GetUserByID(c.Request.Context(), claims.UserID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
+	if !crypto.CheckPassword(user.PasswordHash, req.CurrentPassword) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "current password is incorrect"})
+		return
+	}
+	hash, err := crypto.HashPassword(req.NewPassword)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "hash password failed"})
+		return
+	}
+	user.PasswordHash = hash
+	if err := s.svc.Repo().UpdateUser(c.Request.Context(), user); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "password updated"})
+}
+
+func (s *Server) handleListUsers(c *gin.Context) {
+	users, err := s.svc.Repo().ListUsers(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, users)
+}
+
+func (s *Server) handleCreateUser(c *gin.Context) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Role     string `json:"role"`
+		Enabled  *bool  `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Username) == "" || len(req.Password) < 8 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "username and password (min 8 chars) are required"})
+		return
+	}
+	role := req.Role
+	if role != model.RoleAdmin && role != model.RoleOperator && role != model.RoleViewer {
+		role = model.RoleOperator
+	}
+	hash, err := crypto.HashPassword(req.Password)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	en := true
+	if req.Enabled != nil {
+		en = *req.Enabled
+	}
+	u := model.User{
+		Username:     strings.TrimSpace(req.Username),
+		PasswordHash: hash,
+		Role:         role,
+		Enabled:      en,
+	}
+	if err := s.svc.Repo().CreateUser(c.Request.Context(), &u); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusCreated, u)
+}
+
+func (s *Server) handleUpdateUser(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	u, err := s.svc.Repo().GetUserByID(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+		Role     string `json:"role"`
+		Enabled  *bool  `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if req.Role == model.RoleAdmin || req.Role == model.RoleOperator || req.Role == model.RoleViewer {
+		u.Role = req.Role
+	}
+	if req.Enabled != nil {
+		u.Enabled = *req.Enabled
+	}
+	if strings.TrimSpace(req.Password) != "" {
+		if len(req.Password) < 8 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "password must be at least 8 characters"})
+			return
+		}
+		hash, err := crypto.HashPassword(req.Password)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		u.PasswordHash = hash
+	}
+	if err := s.svc.Repo().UpdateUser(c.Request.Context(), u); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, u)
+}
+
+// --- Dashboard ---
+
+func (s *Server) handleDashboard(c *gin.Context) {
+	ctx := c.Request.Context()
+	routers, _ := s.svc.Repo().ListRouters(ctx)
+	customers, _ := s.svc.Repo().ListCustomers(ctx)
+	peers, _ := s.svc.Repo().ListPeers(ctx, repository.PeerFilter{})
+	pendingTasks, _ := s.svc.Repo().ListSyncTasks(ctx, model.TaskStatusPendingApproval, 100)
+	recentTasks, _ := s.svc.Repo().ListSyncTasks(ctx, "", 20)
+	settings, _ := s.svc.Repo().GetSettingsMap(ctx)
+
+	onlineRouters := 0
+	for _, r := range routers {
+		if r.Enabled && r.LastError == "" && r.LastSeenAt != nil {
+			onlineRouters++
+		}
+	}
+
+	inSync, drifted, pending, errPeers := 0, 0, 0, 0
+	for _, p := range peers {
+		switch p.SyncStatus {
+		case model.SyncStatusInSync:
+			inSync++
+		case model.SyncStatusDrifted:
+			drifted++
+		case model.SyncStatusPendingApproval:
+			pending++
+		case model.SyncStatusError:
+			errPeers++
+		}
+	}
+	syncRate := 100.0
+	if len(peers) > 0 {
+		syncRate = float64(inSync) * 100.0 / float64(len(peers))
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"routers_total":             len(routers),
+		"routers_online":            onlineRouters,
+		"customers_total":           len(customers),
+		"peers_total":               len(peers),
+		"peers_in_sync":             inSync,
+		"peers_drifted":             drifted,
+		"peers_pending_approval":    pending,
+		"peers_error":               errPeers,
+		"sync_rate_pct":             syncRate,
+		"pending_tasks_count":       len(pendingTasks),
+		"global_auto_apply_enabled": strings.EqualFold(settings["global_auto_apply_enabled"], "true"),
+		"scheduler":                 s.svc.Scheduler().GetStatus(),
+		"recent_tasks":              recentTasks,
+	})
+}
+
+// --- Settings & Scheduler ---
+
+func (s *Server) handleGetSettings(c *gin.Context) {
+	items, err := s.svc.Repo().ListSettings(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"settings":  items,
+		"scheduler": s.svc.Scheduler().GetStatus(),
+	})
+}
+
+func (s *Server) handleUpdateSettings(c *gin.Context) {
+	var updates map[string]string
+	if err := c.ShouldBindJSON(&updates); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "expected JSON key-value map"})
+		return
+	}
+
+	ctx := c.Request.Context()
+	current, _ := s.svc.Repo().GetSettingsMap(ctx)
+	newCron := nonEmptyStrVal(updates["sync_cron_expr"], current["sync_cron_expr"])
+	newTZ := nonEmptyStrVal(updates["sync_timezone"], current["sync_timezone"])
+
+	if _, hasCron := updates["sync_cron_expr"]; hasCron || updates["sync_timezone"] != "" {
+		if err := s.svc.Scheduler().UpdateSchedule(newCron, newTZ); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
+	if err := s.svc.Repo().UpdateSettings(ctx, updates); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	retDays := s.svc.Repo().GetSettingInt(ctx, "log_retention_days", 30)
+	compEnabled := s.svc.Repo().GetSettingBool(ctx, "log_compress_enabled", true)
+	s.svc.Logs().UpdatePolicy(retDays, compEnabled)
+
+	c.JSON(http.StatusOK, gin.H{
+		"message":   "settings hot-reloaded",
+		"scheduler": s.svc.Scheduler().GetStatus(),
+	})
+}
+
+func (s *Server) handleCronPreview(c *gin.Context) {
+	var req struct {
+		CronExpr string `json:"cron_expr"`
+		Timezone string `json:"timezone"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	runs, err := scheduler.PreviewNextRuns(req.CronExpr, req.Timezone, 5)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	formatted := make([]string, len(runs))
+	for i, t := range runs {
+		formatted[i] = t.Format("2006-01-02 15:04:05 MST")
+	}
+	c.JSON(http.StatusOK, gin.H{"next_runs": formatted})
+}
+
+func (s *Server) handleTriggerAll(c *gin.Context) {
+	claims := GetClaims(c)
+	started := s.svc.Scheduler().TriggerAsync("manual:" + claims.Username)
+	if !started {
+		c.JSON(http.StatusConflict, gin.H{"error": "a synchronization pipeline is already running"})
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{"message": "full synchronization pipeline triggered"})
+}
+
+// --- Routers ---
+
+type routerUpsertReq struct {
+	Name             string   `json:"name"`
+	SiteCode         string   `json:"site_code"`
+	IPTSummary       string   `json:"ipt_summary"`
+	Vendor           string   `json:"vendor"`
+	Host             string   `json:"host"`
+	NetconfPort      int      `json:"netconf_port"`
+	Username         string   `json:"username"`
+	AuthType         string   `json:"auth_type"`
+	Credential       string   `json:"credential"` // Write-only plaintext SSH private key or password
+	AvailableLSYS    []string `json:"available_lsys"`
+	AvailableVRs     []string `json:"available_vrs"`
+	CommitSync       *bool    `json:"commit_sync"`
+	CommitTimeoutSec int      `json:"commit_timeout_sec"`
+	Enabled          *bool    `json:"enabled"`
+}
+
+func (s *Server) handleListRouters(c *gin.Context) {
+	list, err := s.svc.Repo().ListRouters(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+func (s *Server) handleCreateRouter(c *gin.Context) {
+	var req routerUpsertReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.Host) == "" || strings.TrimSpace(req.Username) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "name, host, and username are required"})
+		return
+	}
+	if strings.TrimSpace(req.Credential) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "credential (SSH private key or password) is required"})
+		return
+	}
+	enc, err := s.cipher.Encrypt(req.Credential)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	lsJSON, _ := json.Marshal(nonNilSlice(req.AvailableLSYS))
+	vrJSON, _ := json.Marshal(nonNilSlice(req.AvailableVRs))
+	port := req.NetconfPort
+	if port <= 0 {
+		port = 830
+	}
+	timeout := req.CommitTimeoutSec
+	if timeout <= 0 {
+		timeout = 150
+	}
+	commitSync := true
+	if req.CommitSync != nil {
+		commitSync = *req.CommitSync
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	rtr := model.Router{
+		Name:                strings.TrimSpace(req.Name),
+		SiteCode:            strings.TrimSpace(req.SiteCode),
+		IPTSummary:          strings.TrimSpace(req.IPTSummary),
+		Vendor:              nonEmptyStrVal(req.Vendor, "junos"),
+		Host:                strings.TrimSpace(req.Host),
+		NetconfPort:         port,
+		Username:            strings.TrimSpace(req.Username),
+		AuthType:            nonEmptyStrVal(req.AuthType, "ssh_key"),
+		EncryptedCredential: model.LongText(enc),
+		AvailableLSYSJSON:   model.LongText(lsJSON),
+		AvailableVRsJSON:    model.LongText(vrJSON),
+		CommitSync:          commitSync,
+		CommitTimeoutSec:    timeout,
+		Enabled:             enabled,
+	}
+	if err := s.svc.Repo().CreateRouter(c.Request.Context(), &rtr); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	rtr.HasCredential = true
+	c.JSON(http.StatusCreated, rtr)
+}
+
+func (s *Server) handleUpdateRouter(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	rtr, err := s.svc.Repo().GetRouter(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "router not found"})
+		return
+	}
+	var req routerUpsertReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Name) != "" {
+		rtr.Name = strings.TrimSpace(req.Name)
+	}
+	rtr.SiteCode = strings.TrimSpace(req.SiteCode)
+	rtr.IPTSummary = strings.TrimSpace(req.IPTSummary)
+	if strings.TrimSpace(req.Vendor) != "" {
+		rtr.Vendor = strings.TrimSpace(req.Vendor)
+	}
+	if strings.TrimSpace(req.Host) != "" {
+		rtr.Host = strings.TrimSpace(req.Host)
+	}
+	if req.NetconfPort > 0 {
+		rtr.NetconfPort = req.NetconfPort
+	}
+	if strings.TrimSpace(req.Username) != "" {
+		rtr.Username = strings.TrimSpace(req.Username)
+	}
+	if strings.TrimSpace(req.AuthType) != "" {
+		rtr.AuthType = strings.TrimSpace(req.AuthType)
+	}
+	if strings.TrimSpace(req.Credential) != "" {
+		enc, err := s.cipher.Encrypt(req.Credential)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		rtr.EncryptedCredential = model.LongText(enc)
+	}
+	if req.AvailableLSYS != nil {
+		lsJSON, _ := json.Marshal(req.AvailableLSYS)
+		rtr.AvailableLSYSJSON = model.LongText(lsJSON)
+	}
+	if req.AvailableVRs != nil {
+		vrJSON, _ := json.Marshal(req.AvailableVRs)
+		rtr.AvailableVRsJSON = model.LongText(vrJSON)
+	}
+	if req.CommitSync != nil {
+		rtr.CommitSync = *req.CommitSync
+	}
+	if req.CommitTimeoutSec > 0 {
+		rtr.CommitTimeoutSec = req.CommitTimeoutSec
+	}
+	if req.Enabled != nil {
+		rtr.Enabled = *req.Enabled
+	}
+
+	if err := s.svc.Repo().UpdateRouter(c.Request.Context(), rtr); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	rtr.HasCredential = rtr.EncryptedCredential != ""
+	c.JSON(http.StatusOK, rtr)
+}
+
+func (s *Server) handleDeleteRouter(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := s.svc.Repo().DeleteRouter(c.Request.Context(), id); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "router deleted"})
+}
+
+func (s *Server) handleTestRouterNetconf(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	summary, err := s.svc.TestRouterNetconf(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": summary})
+}
+
+func (s *Server) handleSyncRouterMetadata(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	res, err := s.svc.SyncRouterMetadata(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+func (s *Server) handleCollectRouter(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	claims := GetClaims(c)
+	count, err := s.svc.CollectRouterPrefixLists(c.Request.Context(), id, claims.Username, 0)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"collected_prefix_lists": count})
+}
+
+// --- Logical Systems, Routing Instances, BGP Communities & Product Profiles ---
+
+type logicalSystemReq struct {
+	Name        string   `json:"name"`
+	RouterIDs   []uint64 `json:"router_ids"`
+	Description string   `json:"description"`
+	SortOrder   int      `json:"sort_order"`
+	Enabled     *bool    `json:"enabled"`
+}
+
+func (s *Server) handleListLogicalSystems(c *gin.Context) {
+	list, err := s.svc.Repo().ListLogicalSystems(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+func (s *Server) handleCreateLogicalSystem(c *gin.Context) {
+	var req logicalSystemReq
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "logical-system name is required"})
+		return
+	}
+	rids := req.RouterIDs
+	if rids == nil {
+		rids = []uint64{}
+	}
+	ridsJSON, _ := json.Marshal(rids)
+	order := req.SortOrder
+	if order == 0 {
+		order = 100
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	item := model.LogicalSystem{
+		Name:          strings.TrimSpace(req.Name),
+		RouterIDsJSON: model.LongText(ridsJSON),
+		Description:   strings.TrimSpace(req.Description),
+		SortOrder:     order,
+		Enabled:       enabled,
+	}
+	if err := s.svc.Repo().CreateLogicalSystem(c.Request.Context(), &item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusCreated, item)
+}
+
+func (s *Server) handleUpdateLogicalSystem(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var req logicalSystemReq
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "logical-system name is required"})
+		return
+	}
+	rids := req.RouterIDs
+	if rids == nil {
+		rids = []uint64{}
+	}
+	ridsJSON, _ := json.Marshal(rids)
+	order := req.SortOrder
+	if order == 0 {
+		order = 100
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	item := model.LogicalSystem{
+		ID:            id,
+		Name:          strings.TrimSpace(req.Name),
+		RouterIDsJSON: model.LongText(ridsJSON),
+		Description:   strings.TrimSpace(req.Description),
+		SortOrder:     order,
+		Enabled:       enabled,
+	}
+	if err := s.svc.Repo().UpdateLogicalSystem(c.Request.Context(), &item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, item)
+}
+
+func (s *Server) handleDeleteLogicalSystem(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := s.svc.Repo().DeleteLogicalSystem(c.Request.Context(), id); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "logical-system deleted"})
+}
+
+type routingInstanceReq struct {
+	Name                string   `json:"name"`
+	ParentLogicalSystem string   `json:"parent_logical_system"`
+	InstanceType        string   `json:"instance_type"`
+	RouterIDs           []uint64 `json:"router_ids"`
+	Description         string   `json:"description"`
+	SortOrder           int      `json:"sort_order"`
+	Enabled             *bool    `json:"enabled"`
+}
+
+func (s *Server) handleListRoutingInstances(c *gin.Context) {
+	list, err := s.svc.Repo().ListRoutingInstances(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+func (s *Server) handleCreateRoutingInstance(c *gin.Context) {
+	var req routingInstanceReq
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "routing-instance name is required"})
+		return
+	}
+	rids := req.RouterIDs
+	if rids == nil {
+		rids = []uint64{}
+	}
+	ridsJSON, _ := json.Marshal(rids)
+	order := req.SortOrder
+	if order == 0 {
+		order = 100
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	item := model.RoutingInstance{
+		Name:                strings.TrimSpace(req.Name),
+		ParentLogicalSystem: strings.TrimSpace(req.ParentLogicalSystem),
+		InstanceType:        nonEmptyStrVal(req.InstanceType, "virtual-router"),
+		RouterIDsJSON:       model.LongText(ridsJSON),
+		Description:         strings.TrimSpace(req.Description),
+		SortOrder:           order,
+		Enabled:             enabled,
+	}
+	if err := s.svc.Repo().CreateRoutingInstance(c.Request.Context(), &item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusCreated, item)
+}
+
+func (s *Server) handleUpdateRoutingInstance(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var req routingInstanceReq
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "routing-instance name is required"})
+		return
+	}
+	rids := req.RouterIDs
+	if rids == nil {
+		rids = []uint64{}
+	}
+	ridsJSON, _ := json.Marshal(rids)
+	order := req.SortOrder
+	if order == 0 {
+		order = 100
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	item := model.RoutingInstance{
+		ID:                  id,
+		Name:                strings.TrimSpace(req.Name),
+		ParentLogicalSystem: strings.TrimSpace(req.ParentLogicalSystem),
+		InstanceType:        nonEmptyStrVal(req.InstanceType, "virtual-router"),
+		RouterIDsJSON:       model.LongText(ridsJSON),
+		Description:         strings.TrimSpace(req.Description),
+		SortOrder:           order,
+		Enabled:             enabled,
+	}
+	if err := s.svc.Repo().UpdateRoutingInstance(c.Request.Context(), &item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, item)
+}
+
+func (s *Server) handleDeleteRoutingInstance(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := s.svc.Repo().DeleteRoutingInstance(c.Request.Context(), id); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "routing-instance deleted"})
+}
+
+func (s *Server) handleListCommunities(c *gin.Context) {
+	list, err := s.svc.Repo().ListCommunities(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+func (s *Server) handleCreateCommunity(c *gin.Context) {
+	var item model.BGPCommunity
+	if err := c.ShouldBindJSON(&item); err != nil || strings.TrimSpace(item.PolicyName) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "policy_name is required"})
+		return
+	}
+	item.ID = 0
+	item.PolicyName = strings.TrimSpace(item.PolicyName)
+	if item.SortOrder == 0 {
+		item.SortOrder = 100
+	}
+	if err := s.svc.Repo().CreateCommunity(c.Request.Context(), &item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusCreated, item)
+}
+
+func (s *Server) handleUpdateCommunity(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var item model.BGPCommunity
+	if err := c.ShouldBindJSON(&item); err != nil || strings.TrimSpace(item.PolicyName) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "policy_name is required"})
+		return
+	}
+	item.ID = id
+	if err := s.svc.Repo().UpdateCommunity(c.Request.Context(), &item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, item)
+}
+
+func (s *Server) handleDeleteCommunity(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := s.svc.Repo().DeleteCommunity(c.Request.Context(), id); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "community deleted"})
+}
+
+func (s *Server) handleListProductProfiles(c *gin.Context) {
+	list, err := s.svc.Repo().ListProductProfiles(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+func (s *Server) handleCreateProductProfile(c *gin.Context) {
+	var item model.ProductProfile
+	if err := c.ShouldBindJSON(&item); err != nil || strings.TrimSpace(item.Code) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "code and display_name are required"})
+		return
+	}
+	item.ID = 0
+	if err := s.svc.Repo().CreateProductProfile(c.Request.Context(), &item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusCreated, item)
+}
+
+func (s *Server) handleUpdateProductProfile(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var item model.ProductProfile
+	if err := c.ShouldBindJSON(&item); err != nil || strings.TrimSpace(item.Code) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "code is required"})
+		return
+	}
+	item.ID = id
+	if err := s.svc.Repo().UpdateProductProfile(c.Request.Context(), &item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, item)
+}
+
+func (s *Server) handleDeleteProductProfile(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := s.svc.Repo().DeleteProductProfile(c.Request.Context(), id); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "product profile deleted"})
+}
+
+// --- Customers & IRR Revisions ---
+
+type customerView struct {
+	model.Customer
+	Snapshots []model.IRRSnapshot `json:"snapshots"`
+}
+
+func (s *Server) handleListCustomers(c *gin.Context) {
+	ctx := c.Request.Context()
+	list, err := s.svc.Repo().ListCustomers(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	out := make([]customerView, len(list))
+	for i, cust := range list {
+		snaps, _ := s.svc.Repo().ListCustomerIRRSnapshots(ctx, cust.ID)
+		// Strip multi-thousand-line text from list summary to keep table payload light.
+		for j := range snaps {
+			snaps[j].CanonicalPrefixesText = ""
+		}
+		out[i] = customerView{Customer: cust, Snapshots: snaps}
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func (s *Server) handleCreateCustomer(c *gin.Context) {
+	var item model.Customer
+	if err := c.ShouldBindJSON(&item); err != nil || strings.TrimSpace(item.CustomerCode) == "" || item.ASN == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "customer_code and valid asn are required"})
+		return
+	}
+	item.ID = 0
+	item.CustomerCode = strings.ToUpper(strings.TrimSpace(item.CustomerCode))
+	if item.MaxPrefixesV4 <= 0 {
+		item.MaxPrefixesV4 = 2000
+	}
+	if item.MaxPrefixesV6 <= 0 {
+		item.MaxPrefixesV6 = 2000
+	}
+	if item.DropGuardPct <= 0 {
+		item.DropGuardPct = 80
+	}
+	if err := s.svc.Repo().CreateCustomer(c.Request.Context(), &item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusCreated, item)
+}
+
+func (s *Server) handleUpdateCustomer(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	existing, err := s.svc.Repo().GetCustomer(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "customer not found"})
+		return
+	}
+	var item model.Customer
+	if err := c.ShouldBindJSON(&item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	item.ID = existing.ID
+	item.CreatedAt = existing.CreatedAt
+	item.CustomerCode = strings.ToUpper(strings.TrimSpace(item.CustomerCode))
+	if err := s.svc.Repo().UpdateCustomer(c.Request.Context(), &item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, item)
+}
+
+func (s *Server) handleDeleteCustomer(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := s.svc.Repo().DeleteCustomer(c.Request.Context(), id); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "customer deleted"})
+}
+
+func (s *Server) handleRefreshCustomerIRR(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	outcomes, err := s.svc.RefreshCustomerIRR(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"outcomes": outcomes})
+}
+
+func (s *Server) handleListIRRRevisions(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	af, _ := strconv.Atoi(c.DefaultQuery("af", "4"))
+	revs, err := s.svc.Repo().ListIRRRevisions(c.Request.Context(), id, af)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, revs)
+}
+
+func (s *Server) handleGetIRRDiff(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	af, _ := strconv.Atoi(c.DefaultQuery("af", "4"))
+	fromVer := parseVersionQuery(c.Query("from"))
+	toVer := parseVersionQuery(c.Query("to"))
+	if fromVer <= 0 || toVer <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid from and to version numbers are required (e.g. ?from=v1&to=v2)"})
+		return
+	}
+	revFrom, err := s.svc.Repo().GetIRRRevisionByVersion(c.Request.Context(), id, af, fromVer)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "source IRR revision not found"})
+		return
+	}
+	revTo, err := s.svc.Repo().GetIRRRevisionByVersion(c.Request.Context(), id, af, toVer)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "target IRR revision not found"})
+		return
+	}
+	d := diff.ComputeUnified(
+		"irr/v"+strconv.Itoa(fromVer),
+		"irr/v"+strconv.Itoa(toVer),
+		string(revFrom.CanonicalPrefixesText),
+		string(revTo.CanonicalPrefixesText),
+	)
+	c.JSON(http.StatusOK, gin.H{
+		"from_version":  fromVer,
+		"to_version":    toVer,
+		"left_text":     revFrom.CanonicalPrefixesText,
+		"right_text":    revTo.CanonicalPrefixesText,
+		"added_count":   d.AddedCount,
+		"removed_count": d.RemovedCount,
+		"unified_diff":  d.Unified,
+	})
+}
+
+// --- Peers, Turn-Up Config Vault & Router History ---
+
+func (s *Server) handleListPeers(c *gin.Context) {
+	var filter repository.PeerFilter
+	if v, err := strconv.ParseUint(c.Query("router_id"), 10, 64); err == nil && v > 0 {
+		filter.RouterID = v
+	}
+	if v, err := strconv.ParseUint(c.Query("customer_id"), 10, 64); err == nil && v > 0 {
+		filter.CustomerID = v
+	}
+	if q, exists := c.GetQuery("logical_system"); exists {
+		filter.LogicalSystem = &q
+	}
+	if q, exists := c.GetQuery("routing_instance"); exists {
+		filter.RoutingInstance = &q
+	}
+	filter.SyncMode = c.Query("sync_mode")
+	filter.SyncStatus = c.Query("sync_status")
+
+	list, err := s.svc.Repo().ListPeers(c.Request.Context(), filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+func (s *Server) handleGetPeer(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	peer, err := s.svc.Repo().GetPeer(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "peer not found"})
+		return
+	}
+	c.JSON(http.StatusOK, peer)
+}
+
+func (s *Server) handlePreviewPeerConfig(c *gin.Context) {
+	var req service.PeerSpecRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	rtrName := "TARGET-ROUTER"
+	rtrID := req.RouterID
+	if rtrID == 0 && len(req.RouterIDs) > 0 {
+		rtrID = req.RouterIDs[0]
+	}
+	if rtrID > 0 {
+		if rtr, err := s.svc.Repo().GetRouter(c.Request.Context(), rtrID); err == nil {
+			rtrName = rtr.Name
+		}
+	}
+	preview, err := s.svc.BuildPeerConfig(c.Request.Context(), req, rtrName, "")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, preview)
+}
+
+func (s *Server) handleCreatePeers(c *gin.Context) {
+	var req service.PeerSpecRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	created, err := s.svc.CreatePeers(c.Request.Context(), req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"peers": created})
+}
+
+func (s *Server) handleUpdatePeer(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var req service.PeerSpecRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	updated, err := s.svc.UpdatePeer(c.Request.Context(), id, req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, updated)
+}
+
+func (s *Server) handleDeletePeer(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := s.svc.Repo().DeletePeer(c.Request.Context(), id); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "peer deleted"})
+}
+
+func (s *Server) handleGetPeerBGPConfig(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	peer, err := s.svc.Repo().GetPeer(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "peer not found"})
+		return
+	}
+	if c.Query("download") == "1" {
+		c.Header("Content-Disposition", "attachment; filename="+peer.BGPGroupName+".junos.conf")
+		c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(peer.SavedBGPConfigText))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"peer_id":          peer.ID,
+		"bgp_group_name":   peer.BGPGroupName,
+		"prefix_list_name": peer.PrefixListName,
+		"router_name":      peer.RouterName,
+		"config_text":      peer.SavedBGPConfigText,
+		"updated_at":       peer.UpdatedAt,
+	})
+}
+
+func (s *Server) handleGetPeerLiveDiff(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	payload, err := s.svc.GetPeerLiveDiff(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, payload)
+}
+
+func (s *Server) handleListRouterRevisions(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	peer, err := s.svc.Repo().GetPeer(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "peer not found"})
+		return
+	}
+	revs, err := s.svc.Repo().ListRouterPLRevisions(c.Request.Context(), peer.RouterID, peer.LogicalSystem, peer.PrefixListName)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, revs)
+}
+
+func (s *Server) handleGetRouterDiff(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	peer, err := s.svc.Repo().GetPeer(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "peer not found"})
+		return
+	}
+	fromVer := parseVersionQuery(c.Query("from"))
+	toVer := parseVersionQuery(c.Query("to"))
+	if fromVer <= 0 || toVer <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid from and to version numbers are required"})
+		return
+	}
+	revFrom, err := s.svc.Repo().GetRouterPLRevisionByVersion(c.Request.Context(), peer.RouterID, peer.LogicalSystem, peer.PrefixListName, fromVer)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "source router revision not found"})
+		return
+	}
+	revTo, err := s.svc.Repo().GetRouterPLRevisionByVersion(c.Request.Context(), peer.RouterID, peer.LogicalSystem, peer.PrefixListName, toVer)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "target router revision not found"})
+		return
+	}
+	d := diff.ComputeUnified(
+		"router/v"+strconv.Itoa(fromVer),
+		"router/v"+strconv.Itoa(toVer),
+		string(revFrom.CanonicalPrefixesText),
+		string(revTo.CanonicalPrefixesText),
+	)
+	c.JSON(http.StatusOK, gin.H{
+		"from_version":  fromVer,
+		"to_version":    toVer,
+		"left_text":     revFrom.CanonicalPrefixesText,
+		"right_text":    revTo.CanonicalPrefixesText,
+		"left_stanza":   revFrom.RawJunosStanza,
+		"right_stanza":  revTo.RawJunosStanza,
+		"added_count":   d.AddedCount,
+		"removed_count": d.RemovedCount,
+		"unified_diff":  d.Unified,
+	})
+}
+
+func (s *Server) handlePushPeerNow(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	claims := GetClaims(c)
+	receipt, err := s.svc.PushPeerNow(c.Request.Context(), id, claims.Username)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, receipt)
+}
+
+func (s *Server) handleRollbackPeer(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	verNo := parseVersionQuery(c.Param("version_no"))
+	if verNo <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid version_no"})
+		return
+	}
+	claims := GetClaims(c)
+	receipt, err := s.svc.RollbackPeerToVersion(c.Request.Context(), id, verNo, claims.Username)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, receipt)
+}
+
+func (s *Server) handleGetPeerLogs(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
+	entries, err := s.svc.Logs().QueryLogs("peer-sync", id, c.Query("q"), limit)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, entries)
+}
+
+// --- Approval Tasks & System Logs ---
+
+func (s *Server) handleListPendingTasks(c *gin.Context) {
+	list, err := s.svc.Repo().ListSyncTasks(c.Request.Context(), model.TaskStatusPendingApproval, 500)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+func (s *Server) handleListTasks(c *gin.Context) {
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
+	list, err := s.svc.Repo().ListSyncTasks(c.Request.Context(), c.Query("status"), limit)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+func (s *Server) handleApproveTask(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	claims := GetClaims(c)
+	succeeded, err := s.svc.ApproveAndPushTasks(c.Request.Context(), []uint64{id}, claims.Username)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "succeeded": succeeded})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"succeeded": succeeded})
+}
+
+func (s *Server) handleRejectTask(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	task, err := s.svc.Repo().GetSyncTask(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
+		return
+	}
+	claims := GetClaims(c)
+	now := time.Now()
+	task.Status = model.TaskStatusRejected
+	task.ApprovedBy = claims.Username
+	task.ApprovedAt = &now
+	_ = s.svc.Repo().UpdateSyncTask(c.Request.Context(), task)
+	_ = s.svc.Repo().UpdatePeerSyncStatus(c.Request.Context(), task.PeerID, model.SyncStatusDrifted)
+	c.JSON(http.StatusOK, gin.H{"message": "task rejected"})
+}
+
+func (s *Server) handleBatchApproveTasks(c *gin.Context) {
+	var req struct {
+		TaskIDs []uint64 `json:"task_ids"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.TaskIDs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "task_ids array is required"})
+		return
+	}
+	claims := GetClaims(c)
+	succeeded, err := s.svc.ApproveAndPushTasks(c.Request.Context(), req.TaskIDs, claims.Username)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "succeeded": succeeded})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"succeeded": succeeded})
+}
+
+func (s *Server) handleQueryLogs(c *gin.Context) {
+	logType := c.DefaultQuery("type", "peer-sync")
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "150"))
+	peerID, _ := strconv.ParseUint(c.Query("peer_id"), 10, 64)
+	entries, err := s.svc.Logs().QueryLogs(logType, peerID, c.Query("q"), limit)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, entries)
+}
+
+func (s *Server) handleListAuditLogs(c *gin.Context) {
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "150"))
+	list, err := s.svc.Repo().ListAuditLogs(c.Request.Context(), limit)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+// --- Helpers ---
+
+func parseIDParam(c *gin.Context, name string) (uint64, bool) {
+	id, err := strconv.ParseUint(c.Param(name), 10, 64)
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid numeric ID"})
+		return 0, false
+	}
+	return id, true
+}
+
+func parseVersionQuery(s string) int {
+	s = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "v")
+	n, _ := strconv.Atoi(s)
+	return n
+}
+
+func nonEmptyStrVal(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(s)
+}
+
+func nonNilSlice(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
