@@ -1,6 +1,6 @@
 # IRR PrefixPilot — 生产环境部署与运维运行指南
 
-[![CI Build and Package](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/ci.yml)
+[![CI Build](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/ci.yml)
 [![Build and Release](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/release.yml/badge.svg)](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/release.yml)
 ![Platform](https://img.shields.io/badge/OS-Debian%2013%2B%20%7C%20Ubuntu%2024.04%2B-A81D33?logo=debian)
 ![Database](https://img.shields.io/badge/DB-PostgreSQL%20%7C%20MySQL%20%7C%20MariaDB-336791)
@@ -10,7 +10,7 @@
 
 **IRR PrefixPilot**（`irr-prefixpilot`）是面向多线 IDC 与 ISP 运营商现网设计的 **BGP Peer 开局配置归档与 IRR Prefix-List 自动化同步平台**，全面支持 **Juniper Junos OS**（Global、`routing-instances` 与 `logical-systems` 多层级架构）。
 
-所有预编译后端二进制、Debian `.deb` 安装包与前端静态资源包均已由云端自动构建发布至 [**GitHub Releases**](https://github.com/Cion-1221/IRR-PrefixPilot/releases)，线上部署**无需安装编译工具链，开箱即用**。
+编译好的**后端服务端程序**（`irr-prefixpilot-linux-amd64` / `arm64`）与**前端 UI 静态文件包**（`irr-prefixpilot-web-dist.tar.gz`）均已自动发布在 [**GitHub Releases**](https://github.com/Cion-1221/IRR-PrefixPilot/releases) 页面，生产服务器直接下载部署即可，无需任何编译环境。
 
 ---
 
@@ -18,12 +18,12 @@
 
 1. [核心功能概览](#1-核心功能概览)
 2. [服务器配置与防火墙网络要求](#2-服务器配置与防火墙网络要求)
-3. [第一步：基础环境准备与数据库部署安装](#3-第一步基础环境准备与数据库部署安装)
-4. [第二步：后端服务端部署安装 (`irr-prefixpilot`)](#4-第二步后端服务端部署安装-irr-prefixpilot)
+3. [第一步：系统依赖与数据库部署安装](#3-第一步系统依赖与数据库部署安装)
+4. [第二步：后端服务端程序部署安装 (`irr-prefixpilot`)](#4-第二步后端服务端程序部署安装-irr-prefixpilot)
 5. [第三步：前端 Web UI 部署安装（Caddy / Nginx / Apache）](#5-第三步前端-web-ui-部署安装caddy--nginx--apache)
 6. [第四步：Juniper 路由器侧受限账号配置](#6-第四步juniper-路由器侧受限账号配置)
 7. [第五步：首次登录初始化与现网平滑上线流程](#7-第五步首次登录初始化与现网平滑上线流程)
-8. [日常运维、日志轮转与版本升级](#8-日常运维日志轮转与版本升级)
+8. [日常运维、日志轮转与平滑升级](#8-日常运维日志轮转与平滑升级)
 
 ---
 
@@ -57,9 +57,9 @@
 
 ---
 
-## 3. 第一步：基础环境准备与数据库部署安装
+## 3. 第一步：系统依赖与数据库部署安装
 
-### 3.1 安装系统基础组件并同步时区
+### 3.1 安装 `bgpq4` 并校准系统时间与时区
 
 确保系统时间与时区准确，以便定时 Cron 任务与每日 `00:00:00` 日志切割（`.log` $\rightarrow$ `.log.YYYY-MM-DD.gz`）精准执行：
 
@@ -105,43 +105,28 @@ EOF
 
 ---
 
-## 4. 第二步：后端服务端部署安装 (`irr-prefixpilot`)
+## 4. 第二步：后端服务端程序部署安装 (`irr-prefixpilot`)
 
-前往 [**GitHub Releases**](https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest) 下载最新版本的安装包：
+从 [**GitHub Releases**](https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest) 直接下载编译好的服务端二进制文件、配置模板与 `systemd` 服务单元：
 
-### 方式 A：通过 `.deb` 包一键安装（Debian 13+ / Ubuntu 24.04+ 强烈推荐）
-
-`.deb` 包会自动检查依赖 `bgpq4`、自动创建低权限系统运行账号 `prefixpilot`、设置 `/etc/irr-prefixpilot` 与 `/var/log/irr-prefixpilot` 安全权限、释放 Web 服务器配置模板，并注册 `irr-prefixpilot.service` 服务：
+### 4.1 创建专用系统账号、目录并下载服务端程序
 
 ```bash
-# 1. 下载最新 .deb 安装包（请将 v1.1.2 替换为实际最新版本号）
-curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/v1.1.2/irr-prefixpilot_1.1.2_amd64.deb
-
-# 2. 使用 APT 安装
-sudo apt install -y ./irr-prefixpilot_1.1.2_amd64.deb
-```
-
-### 方式 B：使用独立静态二进制手动部署（适用于任意 Linux x86_64 / ARM64 发行版）
-
-若不使用 `.deb` 包，可直接下载单静态二进制部署：
-
-```bash
+# 1. 创建无登录权限的专用低权限运行用户及配置/日志目录
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin prefixpilot
 sudo mkdir -p /etc/irr-prefixpilot /var/log/irr-prefixpilot
 
-curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/v1.1.2/irr-prefixpilot-linux-amd64 -o irr-prefixpilot
+# 2. 下载编译好的服务端静态二进制（ARM64 服务器请改为 irr-prefixpilot-linux-arm64）
+curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/irr-prefixpilot-linux-amd64 -o irr-prefixpilot
 sudo install -m 0755 irr-prefixpilot /usr/bin/irr-prefixpilot
+rm -f irr-prefixpilot
 
-curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/v1.1.2/config.example.yaml -o config.yaml
-sudo mv config.yaml /etc/irr-prefixpilot/config.yaml
-
-sudo chown -R root:prefixpilot /etc/irr-prefixpilot && sudo chmod 0750 /etc/irr-prefixpilot
-sudo chmod 0640 /etc/irr-prefixpilot/config.yaml
-sudo chown -R prefixpilot:prefixpilot /var/log/irr-prefixpilot && sudo chmod 0750 /var/log/irr-prefixpilot
+# 3. 下载配置文件模板与 systemd 服务单元
+sudo curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/config.example.yaml -o /etc/irr-prefixpilot/config.yaml
+sudo curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/irr-prefixpilot.service -o /etc/systemd/system/irr-prefixpilot.service
 ```
-*(随后将仓库中的 `deploy/irr-prefixpilot.service` 放入 `/etc/systemd/system/irr-prefixpilot.service` 并执行 `sudo systemctl daemon-reload`。)*
 
-### 修改后端配置 `/etc/irr-prefixpilot/config.yaml` 并启动服务
+### 4.2 修改后端配置 `/etc/irr-prefixpilot/config.yaml`
 
 1. 生成两把独立的 32 字节高强度随机密钥：
    ```bash
@@ -159,7 +144,7 @@ sudo chown -R prefixpilot:prefixpilot /var/log/irr-prefixpilot && sudo chmod 075
      trusted_proxies:
        - "127.0.0.1"
        - "::1"
-     # 若由外部 Caddy / Nginx / Apache 直接托管前端静态目录，可设为 false 仅暴露 /api/*
+     # 由 Caddy / Nginx / Apache 直接托管前端 UI 静态文件时，设为 false 仅暴露 /api/*
      serve_embedded_web: false
 
    database:
@@ -183,42 +168,81 @@ sudo chown -R prefixpilot:prefixpilot /var/log/irr-prefixpilot && sudo chmod 075
      also_stdout: true
    ```
 
-3. 启动后端服务并验证存活接口：
-   ```bash
-   sudo systemctl enable --now irr-prefixpilot
-   sudo systemctl status irr-prefixpilot
+### 4.3 收紧目录权限并启动服务端守护进程
 
-   # 健康检查：返回 {"service":"irr-prefixpilot","status":"ok"} 即代表后端与数据库已正常就绪
-   curl -s http://127.0.0.1:8080/api/health
-   ```
+```bash
+sudo chown -R root:prefixpilot /etc/irr-prefixpilot
+sudo chmod 0750 /etc/irr-prefixpilot
+sudo chmod 0640 /etc/irr-prefixpilot/config.yaml
+sudo chown -R prefixpilot:prefixpilot /var/log/irr-prefixpilot
+sudo chmod 0750 /var/log/irr-prefixpilot
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now irr-prefixpilot
+sudo systemctl status irr-prefixpilot
+
+# 健康检查：返回 {"service":"irr-prefixpilot","status":"ok"} 即代表服务端与数据库均已正常就绪
+curl -s http://127.0.0.1:8080/api/health
+```
 
 ---
 
 ## 5. 第三步：前端 Web UI 部署安装（Caddy / Nginx / Apache）
 
-### 5.1 下载并解压前端静态资源包
+### 5.1 下载并解压前端 UI 静态文件包
 
-从 GitHub Release 下载 `irr-prefixpilot-web-dist.tar.gz` 并解压至 `/var/www/irr-prefixpilot`：
+从 [**GitHub Releases**](https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest) 下载 `irr-prefixpilot-web-dist.tar.gz` 并解压至 `/var/www/irr-prefixpilot`：
 
 ```bash
-curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/v1.1.2/irr-prefixpilot-web-dist.tar.gz
+curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/irr-prefixpilot-web-dist.tar.gz
 
 sudo mkdir -p /var/www/irr-prefixpilot
 sudo tar -xzf irr-prefixpilot-web-dist.tar.gz -C /var/www/irr-prefixpilot
 sudo chmod -R a+rX /var/www/irr-prefixpilot
+rm -f irr-prefixpilot-web-dist.tar.gz
 ```
 
-> **提示**：安装 `.deb` 包后，三套主流 Web 服务器的生产配置模板已自动释放至 `/etc/irr-prefixpilot/webserver/` 目录（均已配好 Vue SPA 路由回退、`Monaco DiffEditor` 所需的 `worker-src 'self' blob:` 安全头、真实 IP 透传，以及适配万行前缀双主控提交的 `180s` `/api/` 超时）。
+### 5.2 配置并启动 Web 服务器（任选 Caddy、Nginx 或 Apache）
 
-### 5.2 配置并启动 Web 服务器（三选一）
+以下三套配置均已包含 Vue SPA 路由回退（`/index.html`）、`Monaco DiffEditor` 所需的 `worker-src 'self' blob:` 安全头、真实客户端 IP 透传，以及适配万行前缀双主控提交的 `180s` `/api/` 超时：
 
-#### 方案 A：使用 Caddy v2（自动签发与续期 HTTPS）
+#### 方案 A：使用 Caddy v2（支持自动 HTTPS）
 
 ```bash
 sudo apt install -y caddy
-sudo cp /etc/irr-prefixpilot/webserver/Caddyfile /etc/caddy/Caddyfile
-# 编辑 Caddyfile，将 prefixpilot.example.com 替换为实际域名（纯内网 HTTP 可改为 :80）
-sudo nano /etc/caddy/Caddyfile
+
+sudo tee /etc/caddy/Caddyfile <<'EOF'
+prefixpilot.example.com {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+		-Server
+	}
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8080 {
+			transport http {
+				read_timeout 180s
+				write_timeout 180s
+			}
+		}
+	}
+
+	handle {
+		root * /var/www/irr-prefixpilot
+		@immutable path /assets/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+		try_files {path} /index.html
+		file_server
+	}
+}
+EOF
+
+# 将 prefixpilot.example.com 替换为你的域名（纯内网 HTTP 访问可改为 :80），然后重载：
 sudo systemctl enable --now caddy
 sudo systemctl reload caddy
 ```
@@ -227,9 +251,50 @@ sudo systemctl reload caddy
 
 ```bash
 sudo apt install -y nginx
-sudo cp /etc/irr-prefixpilot/webserver/nginx.conf /etc/nginx/sites-available/irr-prefixpilot.conf
-# 编辑 server_name 域名或内网 IP（后续可直接执行 certbot --nginx 挂载 HTTPS 证书）
-sudo nano /etc/nginx/sites-available/irr-prefixpilot.conf
+
+sudo tee /etc/nginx/sites-available/irr-prefixpilot.conf <<'EOF'
+server {
+    listen 80;
+    listen [::]:80;
+    server_name prefixpilot.example.com;
+    server_tokens off;
+
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript font/ttf image/svg+xml;
+    gzip_min_length 1024;
+
+    root /var/www/irr-prefixpilot;
+    index index.html;
+
+    location /assets/ {
+        expires 365d;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        try_files $uri =404;
+    }
+
+    location /api/ {
+        proxy_pass         http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header   Host              $host;
+        proxy_set_header   X-Real-IP         $remote_addr;
+        proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+        proxy_send_timeout 180s;
+        client_max_body_size 10m;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+EOF
+
 sudo ln -sf /etc/nginx/sites-available/irr-prefixpilot.conf /etc/nginx/sites-enabled/irr-prefixpilot.conf
 sudo rm -f /etc/nginx/sites-enabled/default
 sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload nginx
@@ -240,14 +305,46 @@ sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload ngin
 ```bash
 sudo apt install -y apache2
 sudo a2enmod proxy proxy_http headers rewrite deflate
-sudo cp /etc/irr-prefixpilot/webserver/apache.conf /etc/apache2/sites-available/irr-prefixpilot.conf
-sudo nano /etc/apache2/sites-available/irr-prefixpilot.conf
+
+sudo tee /etc/apache2/sites-available/irr-prefixpilot.conf <<'EOF'
+<VirtualHost *:80>
+    ServerName prefixpilot.example.com
+    ServerSignature Off
+
+    DocumentRoot /var/www/irr-prefixpilot
+
+    Header always set Content-Security-Policy "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "DENY"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+
+    AddOutputFilterByType DEFLATE text/html text/plain text/css application/json application/javascript font/ttf image/svg+xml
+
+    ProxyPreserveHost On
+    RequestHeader set X-Forwarded-Proto "http"
+    ProxyPass        /api/ http://127.0.0.1:8080/api/ timeout=180
+    ProxyPassReverse /api/ http://127.0.0.1:8080/api/
+
+    <Directory /var/www/irr-prefixpilot>
+        Options -Indexes +FollowSymLinks
+        AllowOverride None
+        Require all granted
+        FallbackResource /index.html
+    </Directory>
+
+    <LocationMatch "^/assets/">
+        Header set Cache-Control "public, max-age=31536000, immutable"
+    </LocationMatch>
+
+    ErrorLog ${APACHE_LOG_DIR}/irr-prefixpilot-error.log
+    CustomLog ${APACHE_LOG_DIR}/irr-prefixpilot-access.log combined
+</VirtualHost>
+EOF
+
 sudo a2dissite 000-default.conf
 sudo a2ensite irr-prefixpilot.conf
 sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo systemctl reload apache2
 ```
-
-*(补充说明：如果不想单独解压维护 `/var/www/irr-prefixpilot` 静态目录，也可将 `config.yaml` 中的 `serve_embedded_web` 保持为 `true`，直接让 Caddy / Nginx / Apache 将全站 `/` 反向代理至 `http://127.0.0.1:8080` 即可，二进制已完整内嵌前端 UI。)*
 
 ---
 
@@ -275,7 +372,7 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
 
 ## 7. 第五步：首次登录初始化与现网平滑上线流程
 
-完成以上四步后，系统已具备完整线上运行条件。按以下顺序即可零风险纳管现网业务：
+完成以上四步后，数据库、后端服务端与前端 Web UI 已全部打通。按以下顺序即可零风险纳管现网业务：
 
 1. **登录 Web 后台并修改初始密码**
    - 浏览器访问部署好的域名或内网地址（右上角可随时切换 **Light / Dark / Auto** 显示模式）。
@@ -285,7 +382,7 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
    - 登录后**立即点击右上角钥匙图标修改管理员密码**；如需分配团队账号，可在 **System & Logs → RBAC Users** 中创建 `operator`（日常开局与审批）或 `viewer`（只读查看）账号。
 
 2. **录入边界路由器并建立字典库（`Routers & Communities`）**
-   - 进入 **Routers → Add Border Router**，填写路由器主机名、机房代号、管理 IP、端口 `830`、账号 `irr-bot`，并将 `./irr_bot_ed25519` 私钥全文粘贴保存（保存后私钥已加密入库，可在服务器执行 `shred -u ./irr_bot_ed25519*` 销毁本地私钥文件）。
+   - 进入 **Routers → Add Border Router**，填写路由器主机名、机房代号、管理 IP、端口 `830`、账号 `irr-bot`，并将 `./irr_bot_ed25519` 私钥全文粘贴保存（保存后私钥已加密入库，可在服务器执行 `shred -u ./irr_bot_ed25519*` 销毁本地临时密钥文件）。
    - 点击该路由器的 **Test** 按钮确认 SSH NETCONF 连通成功。
    - 点击 **Scan Dict** 一键从路由器自动扫描导入现存的 `Logical-Systems`、`Routing-Instances` 与 `BGP Communities`（也可在上方对应标签页纯手工新增定义各业务场景下的自定义实例名与产品线预设 `Product Profiles`）。
    - 点击 **Collect** 采集一次路由器上当前所有的实际 `prefix-list` 作为基准版本。
@@ -302,25 +399,28 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
 
 ---
 
-## 8. 日常运维、日志轮转与版本升级
+## 8. 日常运维、日志轮转与平滑升级
 
 ### 日志与排障（`/var/log/irr-prefixpilot/`）
 * **实时日志**：当天活跃日志写入 `peer-sync.log`（记录每个 Peer 的 `trace_id` 拉取、对比与下发全链路明细）与 `system.log`（记录服务状态与 API 访问审计），也可直接在 Web 端 **System & Logs → Rotating Logs** 检索。
 * **按日切割与压缩清理**：每日零点自动重命名为 `*.log.YYYY-MM-DD`，后台流式压缩为 `*.log.YYYY-MM-DD.gz`，并按 Web 设置的 `log_retention_days` 自动清理过期历史日志。
 * **服务状态查看**：`sudo systemctl status irr-prefixpilot` 或 `sudo journalctl -u irr-prefixpilot -f`。
 
-### 平滑升级新版本
+### 平滑升级服务端与前端 UI
 
 ```bash
-# 1. 升级后端 .deb 包（自动保留已有的 /etc/irr-prefixpilot/config.yaml 不会覆盖）
-curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/<新版本TAG>/irr-prefixpilot_<新版本号>_amd64.deb
-sudo apt install -y ./irr-prefixpilot_<新版本号>_amd64.deb
+# 1. 替换后端服务端二进制并重启服务（原 /etc/irr-prefixpilot/config.yaml 保持不变）
+curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/irr-prefixpilot-linux-amd64 -o irr-prefixpilot
+sudo install -m 0755 irr-prefixpilot /usr/bin/irr-prefixpilot
+rm -f irr-prefixpilot
 sudo systemctl restart irr-prefixpilot
 
-# 2. 更新前端静态资源目录（若采用外部 Web 服务器静态托管模式）
-curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/<新版本TAG>/irr-prefixpilot-web-dist.tar.gz
+# 2. 更新前端 Web UI 静态目录
+curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/irr-prefixpilot-web-dist.tar.gz
 sudo rm -rf /var/www/irr-prefixpilot/*
 sudo tar -xzf irr-prefixpilot-web-dist.tar.gz -C /var/www/irr-prefixpilot
+sudo chmod -R a+rX /var/www/irr-prefixpilot
+rm -f irr-prefixpilot-web-dist.tar.gz
 ```
 
 ### 环境变量覆盖清单（`IPP_` 前缀）

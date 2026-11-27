@@ -1,6 +1,6 @@
 # IRR PrefixPilot — Production Deployment & Operations Guide
 
-[![CI Build and Package](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/ci.yml)
+[![CI Build](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/ci.yml)
 [![Build and Release](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/release.yml/badge.svg)](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/release.yml)
 ![Platform](https://img.shields.io/badge/OS-Debian%2013%2B%20%7C%20Ubuntu%2024.04%2B-A81D33?logo=debian)
 ![Database](https://img.shields.io/badge/DB-PostgreSQL%20%7C%20MySQL%20%7C%20MariaDB-336791)
@@ -8,9 +8,9 @@
 
 **English** | [简体中文](./README_ZH.md)
 
-**IRR PrefixPilot** (`irr-prefixpilot`) is a carrier-grade **BGP Peer Turn-Up & IRR Prefix-List Automation Platform** designed for multi-homed IDC and ISP networks running **Juniper Junos OS** across Global, `routing-instances` (VR/VRF), and `logical-systems` (LSYS) contexts.
+**IRR PrefixPilot** (`irr-prefixpilot`) is a carrier-grade **BGP Peer Turn-Up & IRR Prefix-List Automation Platform** built for multi-homed IDC and ISP networks running **Juniper Junos OS** across Global, `routing-instances` (VR/VRF), and `logical-systems` (LSYS) contexts.
 
-All pre-compiled binaries, Debian `.deb` installers, and standalone Web UI bundles are published ready-to-run on the [**GitHub Releases**](https://github.com/Cion-1221/IRR-PrefixPilot/releases) page.
+Pre-compiled **backend server binaries** (`irr-prefixpilot-linux-amd64` / `arm64`) and **frontend Web UI static bundles** (`irr-prefixpilot-web-dist.tar.gz`) are published on the [**GitHub Releases**](https://github.com/Cion-1221/IRR-PrefixPilot/releases) page—no build toolchain is required on your production server.
 
 ---
 
@@ -18,7 +18,7 @@ All pre-compiled binaries, Debian `.deb` installers, and standalone Web UI bundl
 
 1. [Core Capabilities](#1-core-capabilities)
 2. [Server Sizing & Network Firewall Requirements](#2-server-sizing--network-firewall-requirements)
-3. [Step 1: OS Preparation & Database Deployment](#3-step-1-os-preparation--database-deployment)
+3. [Step 1: OS Dependencies & Database Deployment](#3-step-1-os-dependencies--database-deployment)
 4. [Step 2: Backend Server Deployment (`irr-prefixpilot`)](#4-step-2-backend-server-deployment-irr-prefixpilot)
 5. [Step 3: Frontend Web UI Deployment (Caddy / Nginx / Apache)](#5-step-3-frontend-web-ui-deployment-caddy--nginx--apache)
 6. [Step 4: Juniper Junos Router Account Configuration](#6-step-4-juniper-junos-router-account-configuration)
@@ -30,7 +30,7 @@ All pre-compiled binaries, Debian `.deb` installers, and standalone Web UI bundl
 ## 1. Core Capabilities
 
 * **Pure IRR Driven (`bgpq4`)**: Queries customer `AS-SET` (or automatically falls back to `AS<ASN>`), supports `-A` subnet aggregation and static extra prefixes, and enforces **empty-list**, **per-customer ceiling (`1K–15K+`)**, and **sudden drop-ratio (`drop_guard_pct`)** safety guardrails.
-* **Web-Defined Dictionaries**: Dynamically define Border Routers, `logical-systems`, `routing-instances`, BGP Communities, and IPT Product Profiles in the Web UI (or import them in 1 click from live routers via read-only NETCONF `Scan Dict`).
+* **Web-Defined Dictionaries**: Dynamically define Border Routers, custom `logical-systems`, custom `routing-instances`, BGP Communities, and IPT Product Profiles in the Web UI (or import them in 1 click from live routers via read-only NETCONF `Scan Dict`).
 * **4-Step BGP Peer Turn-Up Wizard & Config Vault**: Point-and-click assembly of hardened Junos `set` configurations (eliminating `0.0.0.0/0` placeholders, enforcing RTBH `next-hop discard`, fixing `then next term` policy fallthrough, and archiving each Peer's full BGP config permanently).
 * **Three Sync Modes & Dual-Track Oxidized History**: Per-Peer `observe_only`, `manual_approve`, and `auto_apply` modes; independent rolling revision history (`N` versions) for both `bgpq4` snapshots and live router `prefix-list` states; virtualized 10K-line **Monaco DiffEditor** with **Light / Dark / Auto** themes and 1-click NETCONF rollback.
 * **Zero-Impact Junos NETCONF Push**: Kernel-restricted login class + `<lock-configuration/>` exclusive lock + `replace:` stanza update + rollback diff scope assertion + `commit check` + batched `commit synchronize`.
@@ -43,7 +43,7 @@ All pre-compiled binaries, Debian `.deb` installers, and standalone Web UI bundl
 
 | Deployment Scale | vCPU | Memory (RAM) | Disk (SSD) | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **Standard Production**<br>*(100 Customers / 200+ Peers / 1K–10K prefixes)* | **2 – 4 vCPU** | **4 GB** | **40 GB** | Daemon uses ~80 MB RAM; 4 GB covers local PostgreSQL/MariaDB buffer cache (2 GB if using an external DB) |
+| **Standard Production**<br>*(100 Customers / 200+ Peers / 1K–10K prefixes)* | **2 – 4 vCPU** | **4 GB** | **40 GB** | Server binary uses ~80 MB RAM; 4 GB covers local PostgreSQL/MariaDB buffer cache (2 GB if using an external DB) |
 | **Large Carrier Scale**<br>*(500+ Customers / 1000+ Peers)* | **4 vCPU** | **8 GB** | **80 GB** | Supports higher `bgpq4` concurrency and extended revision retention |
 
 ### Firewall & Reachability Matrix
@@ -57,11 +57,11 @@ All pre-compiled binaries, Debian `.deb` installers, and standalone Web UI bundl
 
 ---
 
-## 3. Step 1: OS Preparation & Database Deployment
+## 3. Step 1: OS Dependencies & Database Deployment
 
-### 3.1 Install Base Utilities & Configure Time Synchronization
+### 3.1 Install `bgpq4` & Configure System Time
 
-Accurate system time ensures exact Cron execution and midnight log rollover (`.log` -> `.log.YYYY-MM-DD.gz`):
+Accurate time synchronization ensures reliable Cron execution and midnight log rotation (`.log` -> `.log.YYYY-MM-DD.gz`):
 
 ```bash
 sudo apt update
@@ -73,7 +73,7 @@ sudo timedatectl set-ntp true
 bgpq4 -v
 ```
 
-### 3.2 Install and Initialize the Database (Choose One)
+### 3.2 Deploy and Initialize the Database (Choose One)
 
 IRR PrefixPilot automatically creates and migrates all database tables on first startup. Choose **PostgreSQL 15+** (recommended), **MariaDB 10.6+**, or **MySQL 8.0+**:
 
@@ -107,41 +107,26 @@ EOF
 
 ## 4. Step 2: Backend Server Deployment (`irr-prefixpilot`)
 
-Download the latest release artifacts from [**GitHub Releases**](https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest):
+Download the pre-compiled server binary, configuration template, and `systemd` service unit from [**GitHub Releases**](https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest):
 
-### Method A: Install via `.deb` Package (Recommended for Debian 13+ / Ubuntu 24.04+)
-
-The `.deb` installer automatically verifies `bgpq4`, creates the unprivileged `prefixpilot` system user, sets directory permissions on `/etc/irr-prefixpilot` and `/var/log/irr-prefixpilot`, installs web server templates, and registers `irr-prefixpilot.service`:
+### 4.1 Create System User, Directories, and Install Binary
 
 ```bash
-# 1. Download the .deb package (replace v1.1.2 with the latest release version)
-curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/v1.1.2/irr-prefixpilot_1.1.2_amd64.deb
-
-# 2. Install via APT
-sudo apt install -y ./irr-prefixpilot_1.1.2_amd64.deb
-```
-
-### Method B: Manual Binary Installation (Any Linux x86_64 / ARM64 Distribution)
-
-If not using `.deb` packaging:
-
-```bash
+# 1. Create dedicated unprivileged system user and directories
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin prefixpilot
 sudo mkdir -p /etc/irr-prefixpilot /var/log/irr-prefixpilot
 
-curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/v1.1.2/irr-prefixpilot-linux-amd64 -o irr-prefixpilot
+# 2. Download pre-compiled server binary (use irr-prefixpilot-linux-arm64 on ARM64 hosts)
+curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/irr-prefixpilot-linux-amd64 -o irr-prefixpilot
 sudo install -m 0755 irr-prefixpilot /usr/bin/irr-prefixpilot
+rm -f irr-prefixpilot
 
-curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/v1.1.2/config.example.yaml -o config.yaml
-sudo mv config.yaml /etc/irr-prefixpilot/config.yaml
-
-sudo chown -R root:prefixpilot /etc/irr-prefixpilot && sudo chmod 0750 /etc/irr-prefixpilot
-sudo chmod 0640 /etc/irr-prefixpilot/config.yaml
-sudo chown -R prefixpilot:prefixpilot /var/log/irr-prefixpilot && sudo chmod 0750 /var/log/irr-prefixpilot
+# 3. Download bootstrap configuration file and systemd unit
+sudo curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/config.example.yaml -o /etc/irr-prefixpilot/config.yaml
+sudo curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/irr-prefixpilot.service -o /etc/systemd/system/irr-prefixpilot.service
 ```
-*(Copy `deploy/irr-prefixpilot.service` to `/etc/systemd/system/irr-prefixpilot.service` and run `sudo systemctl daemon-reload`.)*
 
-### Configure `/etc/irr-prefixpilot/config.yaml` & Start the Backend
+### 4.2 Configure `/etc/irr-prefixpilot/config.yaml`
 
 1. Generate two independent 32-byte cryptographic secrets:
    ```bash
@@ -159,11 +144,11 @@ sudo chown -R prefixpilot:prefixpilot /var/log/irr-prefixpilot && sudo chmod 075
      trusted_proxies:
        - "127.0.0.1"
        - "::1"
-     # Set to false if Caddy / Nginx / Apache serves static files from /var/www/irr-prefixpilot
+     # Set to false when Caddy / Nginx / Apache hosts static UI files from /var/www/irr-prefixpilot
      serve_embedded_web: false
 
    database:
-     # Set "postgres" or "mysql" (use "mysql" or "mariadb" for MariaDB / MySQL)
+     # Supported values: postgres | mysql | mariadb
      driver: "postgres"
      # PostgreSQL DSN:
      dsn: "host=127.0.0.1 port=5432 user=ipp password=ReplaceWithStrongDBPassword! dbname=irr_prefixpilot sslmode=disable TimeZone=Asia/Hong_Kong"
@@ -183,42 +168,81 @@ sudo chown -R prefixpilot:prefixpilot /var/log/irr-prefixpilot && sudo chmod 075
      also_stdout: true
    ```
 
-3. Start the backend daemon and verify health:
-   ```bash
-   sudo systemctl enable --now irr-prefixpilot
-   sudo systemctl status irr-prefixpilot
+### 4.3 Lock Permissions & Start the Backend Service
 
-   # Verify API & database readiness (returns {"service":"irr-prefixpilot","status":"ok"})
-   curl -s http://127.0.0.1:8080/api/health
-   ```
+```bash
+sudo chown -R root:prefixpilot /etc/irr-prefixpilot
+sudo chmod 0750 /etc/irr-prefixpilot
+sudo chmod 0640 /etc/irr-prefixpilot/config.yaml
+sudo chown -R prefixpilot:prefixpilot /var/log/irr-prefixpilot
+sudo chmod 0750 /var/log/irr-prefixpilot
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now irr-prefixpilot
+sudo systemctl status irr-prefixpilot
+
+# Verify API & database readiness (returns {"service":"irr-prefixpilot","status":"ok"})
+curl -s http://127.0.0.1:8080/api/health
+```
 
 ---
 
 ## 5. Step 3: Frontend Web UI Deployment (Caddy / Nginx / Apache)
 
-### 5.1 Extract the Frontend Static Bundle
+### 5.1 Download and Extract the Frontend UI Bundle
 
-Download `irr-prefixpilot-web-dist.tar.gz` from the same GitHub Release and extract it into `/var/www/irr-prefixpilot`:
+Download `irr-prefixpilot-web-dist.tar.gz` from [**GitHub Releases**](https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest) and extract it into `/var/www/irr-prefixpilot`:
 
 ```bash
-curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/v1.1.2/irr-prefixpilot-web-dist.tar.gz
+curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/irr-prefixpilot-web-dist.tar.gz
 
 sudo mkdir -p /var/www/irr-prefixpilot
 sudo tar -xzf irr-prefixpilot-web-dist.tar.gz -C /var/www/irr-prefixpilot
 sudo chmod -R a+rX /var/www/irr-prefixpilot
+rm -f irr-prefixpilot-web-dist.tar.gz
 ```
 
-> **Note**: Ready-to-use configuration templates are automatically installed under `/etc/irr-prefixpilot/webserver/` by the `.deb` package (and available in `deploy/webserver/` in the repository). All templates pre-configure SPA `index.html` routing, Monaco WebWorker CSP headers (`worker-src 'self' blob:`), real-IP forwarding, and `180s` `/api/` proxy timeouts.
+### 5.2 Configure Your Web Server (Choose Caddy, Nginx, or Apache)
 
-### 5.2 Configure Your Web Server (Choose One)
+All three configurations below include HTML5 SPA fallback (`/index.html`), `worker-src 'self' blob:` CSP for Monaco DiffEditor WebWorkers, real client IP forwarding, and a `180s` `/api/` timeout for synchronous Junos `commit synchronize` operations:
 
-#### Option A: Caddy v2 (Automatic HTTPS)
+#### Option A: Caddy v2
 
 ```bash
 sudo apt install -y caddy
-sudo cp /etc/irr-prefixpilot/webserver/Caddyfile /etc/caddy/Caddyfile
-# Edit /etc/caddy/Caddyfile and replace prefixpilot.example.com with your domain or IP (:80)
-sudo nano /etc/caddy/Caddyfile
+
+sudo tee /etc/caddy/Caddyfile <<'EOF'
+prefixpilot.example.com {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+		-Server
+	}
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8080 {
+			transport http {
+				read_timeout 180s
+				write_timeout 180s
+			}
+		}
+	}
+
+	handle {
+		root * /var/www/irr-prefixpilot
+		@immutable path /assets/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+		try_files {path} /index.html
+		file_server
+	}
+}
+EOF
+
+# Replace prefixpilot.example.com with your domain (or :80 for internal HTTP), then reload:
 sudo systemctl enable --now caddy
 sudo systemctl reload caddy
 ```
@@ -227,9 +251,50 @@ sudo systemctl reload caddy
 
 ```bash
 sudo apt install -y nginx
-sudo cp /etc/irr-prefixpilot/webserver/nginx.conf /etc/nginx/sites-available/irr-prefixpilot.conf
-# Edit server_name (and optionally enable TLS via certbot --nginx)
-sudo nano /etc/nginx/sites-available/irr-prefixpilot.conf
+
+sudo tee /etc/nginx/sites-available/irr-prefixpilot.conf <<'EOF'
+server {
+    listen 80;
+    listen [::]:80;
+    server_name prefixpilot.example.com;
+    server_tokens off;
+
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript font/ttf image/svg+xml;
+    gzip_min_length 1024;
+
+    root /var/www/irr-prefixpilot;
+    index index.html;
+
+    location /assets/ {
+        expires 365d;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        try_files $uri =404;
+    }
+
+    location /api/ {
+        proxy_pass         http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header   Host              $host;
+        proxy_set_header   X-Real-IP         $remote_addr;
+        proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+        proxy_send_timeout 180s;
+        client_max_body_size 10m;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+EOF
+
 sudo ln -sf /etc/nginx/sites-available/irr-prefixpilot.conf /etc/nginx/sites-enabled/irr-prefixpilot.conf
 sudo rm -f /etc/nginx/sites-enabled/default
 sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload nginx
@@ -240,14 +305,46 @@ sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload ngin
 ```bash
 sudo apt install -y apache2
 sudo a2enmod proxy proxy_http headers rewrite deflate
-sudo cp /etc/irr-prefixpilot/webserver/apache.conf /etc/apache2/sites-available/irr-prefixpilot.conf
-sudo nano /etc/apache2/sites-available/irr-prefixpilot.conf
+
+sudo tee /etc/apache2/sites-available/irr-prefixpilot.conf <<'EOF'
+<VirtualHost *:80>
+    ServerName prefixpilot.example.com
+    ServerSignature Off
+
+    DocumentRoot /var/www/irr-prefixpilot
+
+    Header always set Content-Security-Policy "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "DENY"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+
+    AddOutputFilterByType DEFLATE text/html text/plain text/css application/json application/javascript font/ttf image/svg+xml
+
+    ProxyPreserveHost On
+    RequestHeader set X-Forwarded-Proto "http"
+    ProxyPass        /api/ http://127.0.0.1:8080/api/ timeout=180
+    ProxyPassReverse /api/ http://127.0.0.1:8080/api/
+
+    <Directory /var/www/irr-prefixpilot>
+        Options -Indexes +FollowSymLinks
+        AllowOverride None
+        Require all granted
+        FallbackResource /index.html
+    </Directory>
+
+    <LocationMatch "^/assets/">
+        Header set Cache-Control "public, max-age=31536000, immutable"
+    </LocationMatch>
+
+    ErrorLog ${APACHE_LOG_DIR}/irr-prefixpilot-error.log
+    CustomLog ${APACHE_LOG_DIR}/irr-prefixpilot-access.log combined
+</VirtualHost>
+EOF
+
 sudo a2dissite 000-default.conf
 sudo a2ensite irr-prefixpilot.conf
 sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo systemctl reload apache2
 ```
-
-*(Alternative Single-Binary Mode: If you prefer not to manage `/var/www/irr-prefixpilot` separately, set `serve_embedded_web: true` in `config.yaml` and proxy `/` directly to `http://127.0.0.1:8080`.)*
 
 ---
 
@@ -276,14 +373,14 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
 ## 7. Step 5: Initial Sign-In & Smooth Production Cutover
 
 1. **Sign In & Secure Admin Credentials**
-   - Open `https://your-domain` in your browser (choose **Light**, **Dark**, or **Auto** theme in the top-right corner).
+   - Open your deployed URL in the browser (select **Light**, **Dark**, or **Auto** theme in the top-right corner).
    - Sign in with default credentials:
      - **Username**: `admin`
      - **Password**: `Admin@2026`
    - Click the **Key icon** in the top navigation bar immediately to update the `admin` password, and optionally create `operator` / `viewer` accounts under **System & Logs → RBAC Users**.
 
 2. **Register Routers & Populate Dictionaries (`Routers & Communities`)**
-   - Go to **Routers & Communities → Routers → Add Border Router**, enter the router management IP, port `830`, username `irr-bot`, and paste the private key from `./irr_bot_ed25519` (encrypted in DB via AES-256-GCM; delete the local key file afterward: `shred -u ./irr_bot_ed25519*`).
+   - Go to **Routers & Communities → Routers → Add Border Router**, enter the router management IP, port `830`, username `irr-bot`, and paste the private key from `./irr_bot_ed25519` (encrypted in DB via AES-256-GCM; shred the temporary local key afterward: `shred -u ./irr_bot_ed25519*`).
    - Click **Test** to verify SSH NETCONF connectivity.
    - Click **Scan Dict** to automatically import existing `logical-systems`, `routing-instances`, and `policy-options community` entries from the router—or define your custom names manually under the **Logical-Systems**, **Routing-Instances**, **BGP Communities**, and **Product Profiles** tabs.
    - Click **Collect** to snapshot all live `prefix-list` configurations currently on the router.
@@ -306,18 +403,21 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
 * Active daily logs write to `peer-sync.log` (per-Peer `trace_id` execution trail) and `system.log`.
 * At `00:00:00` each day, logs atomically rotate to `peer-sync.log.YYYY-MM-DD` / `system.log.YYYY-MM-DD`, compress asynchronously into `.gz`, and prune files older than `log_retention_days` (configurable live in the Web UI).
 
-### Zero-Downtime Version Upgrade
+### Upgrading Server Binary & Frontend UI
 
 ```bash
-# 1. Upgrade backend .deb (preserves existing /etc/irr-prefixpilot/config.yaml)
-curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/<NEW_TAG>/irr-prefixpilot_<NEW_VER>_amd64.deb
-sudo apt install -y ./irr-prefixpilot_<NEW_VER>_amd64.deb
+# 1. Replace backend server binary and restart daemon
+curl -L https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/irr-prefixpilot-linux-amd64 -o irr-prefixpilot
+sudo install -m 0755 irr-prefixpilot /usr/bin/irr-prefixpilot
+rm -f irr-prefixpilot
 sudo systemctl restart irr-prefixpilot
 
-# 2. Refresh static Web UI bundle (if using Static Web Hosting mode)
-curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/download/<NEW_TAG>/irr-prefixpilot-web-dist.tar.gz
+# 2. Refresh frontend Web UI static files
+curl -LO https://github.com/Cion-1221/IRR-PrefixPilot/releases/latest/download/irr-prefixpilot-web-dist.tar.gz
 sudo rm -rf /var/www/irr-prefixpilot/*
 sudo tar -xzf irr-prefixpilot-web-dist.tar.gz -C /var/www/irr-prefixpilot
+sudo chmod -R a+rX /var/www/irr-prefixpilot
+rm -f irr-prefixpilot-web-dist.tar.gz
 ```
 
 ### Environment Variable Overrides (`IPP_*`)

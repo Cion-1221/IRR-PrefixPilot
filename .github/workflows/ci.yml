@@ -1,5 +1,5 @@
 # // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
-name: CI Build and Package
+name: CI Build
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
 
 jobs:
   build:
-    name: Build Web UI, Run Tests, and Package Binary
+    name: Build Frontend UI, Run Tests, and Compile Server Binaries
     runs-on: ubuntu-latest
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
@@ -47,34 +47,24 @@ jobs:
           CGO_ENABLED=0 go vet ./...
           CGO_ENABLED=0 go test -v ./...
 
-      - name: Compile static Linux binaries (amd64 & arm64)
+      - name: Compile static Linux server binaries (amd64 & arm64)
         run: |
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/irr-prefixpilot ./cmd/irr-prefixpilot
-          cp dist/irr-prefixpilot dist/irr-prefixpilot-linux-amd64
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/irr-prefixpilot-linux-amd64 ./cmd/irr-prefixpilot
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/irr-prefixpilot-linux-arm64 ./cmd/irr-prefixpilot
-
-      - name: Package Debian (.deb) installer via nFPM
-        run: |
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.2
-          $(go env GOPATH)/bin/nfpm pkg -f deploy/nfpm.yaml -p deb -t dist/
-          rm -f dist/irr-prefixpilot
           cp deploy/config.example.yaml dist/config.example.yaml
-          cp deploy/webserver/Caddyfile dist/Caddyfile.example
-          cp deploy/webserver/nginx.conf dist/nginx.conf.example
-          cp deploy/webserver/apache.conf dist/apache.conf.example
+          cp deploy/irr-prefixpilot.service dist/irr-prefixpilot.service
           cd dist && sha256sum * > SHA256SUMS.txt
 
-      - name: Upload compiled binaries, web bundle, and .deb package
+      - name: Upload server binaries and frontend UI bundle
         uses: actions/upload-artifact@v4
         with:
-          name: irr-prefixpilot-linux-packages
+          name: irr-prefixpilot-artifacts
           path: |
             dist/irr-prefixpilot-linux-amd64
             dist/irr-prefixpilot-linux-arm64
             dist/irr-prefixpilot-web-dist.tar.gz
-            dist/*.deb
             dist/config.example.yaml
-            dist/*.example
+            dist/irr-prefixpilot.service
             dist/SHA256SUMS.txt
           retention-days: 30
