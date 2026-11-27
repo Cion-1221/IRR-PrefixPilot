@@ -21,7 +21,10 @@ import (
 
 type fakeIRRRunner struct{}
 
-func (fakeIRRRunner) Run(_ context.Context, _ string, _ ...string) ([]byte, []byte, error) {
+func (fakeIRRRunner) Run(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+	if len(args) > 0 && args[0] == "-6" {
+		return []byte(`{"ipp_prefixes":[{"prefix":"2001:db8:100::/48","exact":true},{"prefix":"2001:db8:200::/48","exact":true}]}`), nil, nil
+	}
 	return []byte(`{"ipp_prefixes":[{"prefix":"203.0.113.0/24","exact":true},{"prefix":"198.51.100.0/22","exact":true}]}`), nil, nil
 }
 
@@ -172,14 +175,16 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 		t.Fatalf("create customer failed (%d): %s", custResp.Code, custResp.Body.String())
 	}
 
-	// 4. Create Peer with RefreshIRRFirst + manual_approve mode
+	// 4. Create Dual-Stack Peers (IPv4 + IPv6) sharing unified AS-ALLCLOUD with RefreshIRRFirst + manual_approve mode
 	peerResp := doReq(http.MethodPost, "/api/v1/peers", loginData.Token, map[string]any{
 		"customer_id":       1,
 		"router_ids":        []uint64{1},
 		"logical_system":    "ASLINE",
-		"address_family":    4,
+		"dual_stack":        true,
 		"neighbor_ip":       "10.1.10.151",
 		"local_ip_cidr":     "10.1.10.150/31",
+		"neighbor_ip_v6":    "2001:db8:ffff::2",
+		"local_ip_cidr_v6":  "2001:db8:ffff::1/127",
 		"interface_name":    "ae2",
 		"vlan_unit":         622,
 		"community_ids":     []uint64{2, 3},
@@ -188,6 +193,15 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 	})
 	if peerResp.Code != http.StatusCreated {
 		t.Fatalf("create peer failed (%d): %s", peerResp.Code, peerResp.Body.String())
+	}
+	if !bytes.Contains(peerResp.Body.Bytes(), []byte("PL-C-LS-ASLINE-ALLCLOUD-AS136038-V6")) {
+		t.Fatalf("expected dual-stack IPv6 peer PL-C-LS-ASLINE-ALLCLOUD-AS136038-V6 in response: %s", peerResp.Body.String())
+	}
+
+	// Verify customer list returns both IPv4 (af=4) and IPv6 (af=6) snapshots populated from unified AS-ALLCLOUD
+	custListResp := doReq(http.MethodGet, "/api/v1/customers", loginData.Token, nil)
+	if custListResp.Code != http.StatusOK || !bytes.Contains(custListResp.Body.Bytes(), []byte(`"address_family":6`)) {
+		t.Fatalf("expected customer snapshots to include IPv6 from unified AS-SET, got: %s", custListResp.Body.String())
 	}
 
 	// 5. Run full pipeline -> should collect 0.0.0.0/0 from router and create pending approval ticket!
@@ -200,14 +214,18 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 		t.Fatalf("expected pending task, got (%d): %s", tasksResp.Code, tasksResp.Body.String())
 	}
 
-	// 6. Approve pending ticket #1 -> pushes via fakeRouterDriver and marks Peer in_sync!
-	appResp := doReq(http.MethodPost, "/api/v1/tasks/1/approve", loginData.Token, nil)
-	if appResp.Code != http.StatusOK {
-		t.Fatalf("approve task failed (%d): %s", appResp.Code, appResp.Body.String())
+	// 6. Approve both pending tickets (#1 IPv6 and #2 IPv4) -> pushes via fakeRouterDriver and marks both Peers in_sync!
+	for _, taskID := range []string{"1", "2"} {
+		appResp := doReq(http.MethodPost, "/api/v1/tasks/"+taskID+"/approve", loginData.Token, nil)
+		if appResp.Code != http.StatusOK {
+			t.Fatalf("approve task %s failed (%d): %s", taskID, appResp.Code, appResp.Body.String())
+		}
 	}
 
-	diffResp := doReq(http.MethodGet, "/api/v1/peers/1/live-diff", loginData.Token, nil)
-	if diffResp.Code != http.StatusOK || bytes.Contains(diffResp.Body.Bytes(), []byte(`"has_changes":true`)) {
-		t.Fatalf("expected zero live diff after approval, got: %s", diffResp.Body.String())
+	for _, peerID := range []string{"1", "2"} {
+		diffResp := doReq(http.MethodGet, "/api/v1/peers/"+peerID+"/live-diff", loginData.Token, nil)
+		if diffResp.Code != http.StatusOK || bytes.Contains(diffResp.Body.Bytes(), []byte(`"has_changes":true`)) {
+			t.Fatalf("expected zero live diff for peer %s after approval, got: %s", peerID, diffResp.Body.String())
+		}
 	}
 }

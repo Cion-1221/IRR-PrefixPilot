@@ -183,36 +183,32 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, 
 		return "", err
 	}
 
-	// Determine which (customer_id, address_family) pairs are active across customers/peers.
-	neededAF := make(map[uint64]map[int]bool)
-	for _, c := range customers {
-		if !c.Enabled {
-			continue
-		}
-		neededAF[c.ID] = map[int]bool{4: true}
-		if strings.TrimSpace(c.AsSetV6) != "" {
-			neededAF[c.ID][6] = true
-		}
+	type custAFKey struct {
+		custID uint64
+		af     int
 	}
+
+	// Query both IPv4 (-4) and IPv6 (-6) for every enabled customer so a single unified AS-SET
+	// (containing both route and route6 objects) automatically populates both address families.
+	activePeerAF := make(map[custAFKey]bool)
 	for _, p := range peers {
-		if p.Enabled && neededAF[p.CustomerID] != nil {
-			neededAF[p.CustomerID][p.AddressFamily] = true
+		if p.Enabled {
+			activePeerAF[custAFKey{custID: p.CustomerID, af: p.AddressFamily}] = true
 		}
 	}
 
+	prevCountMap := make(map[custAFKey]int)
 	var jobs []irr.JobSpec
 	for _, c := range customers {
 		if !c.Enabled {
 			continue
 		}
 		for _, af := range []int{4, 6} {
-			if !neededAF[c.ID][af] {
-				continue
-			}
 			prevCount := 0
 			if snap, _ := s.repo.GetIRRSnapshot(ctx, c.ID, af); snap != nil {
 				prevCount = snap.PrefixCount
 			}
+			prevCountMap[custAFKey{custID: c.ID, af: af}] = prevCount
 			jobs = append(jobs, irr.JobSpec{
 				Customer:        c,
 				AddressFamily:   af,
@@ -222,18 +218,20 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, 
 	}
 
 	outcomes := s.irrEngine.FetchBatch(ctx, jobs, irrOpts)
-	type custAFKey struct {
-		custID uint64
-		af     int
-	}
 	outcomeMap := make(map[custAFKey]irr.FetchOutcome, len(outcomes))
 	blockedCount := 0
 
 	for _, oc := range outcomes {
-		outcomeMap[custAFKey{custID: oc.CustomerID, af: oc.AddressFamily}] = oc
+		key := custAFKey{custID: oc.CustomerID, af: oc.AddressFamily}
+		outcomeMap[key] = oc
 		if oc.BlockedOverwrite {
-			blockedCount++
 			_ = s.repo.SaveBlockedIRRSnapshot(ctx, oc.CustomerID, oc.AddressFamily, oc.QueryTarget, oc.Status, oc.ErrorMessage)
+			// Suppress false-positive alerts when an unused address family (no active Peer and no prior prefixes)
+			// simply has 0 registered routes in a single-stack customer's AS-SET.
+			if oc.Status == model.FetchStatusEmptyBlocked && !activePeerAF[key] && prevCountMap[key] == 0 {
+				continue
+			}
+			blockedCount++
 			s.logs.PeerSync.Warn("customer IRR fetch blocked by safeguard",
 				"trace_id", runTraceID,
 				"cust", oc.CustomerCode,

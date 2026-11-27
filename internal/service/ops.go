@@ -158,7 +158,8 @@ func mergeStringJSON(existingJSON string, incoming []string) []string {
 	return out
 }
 
-// RefreshCustomerIRR triggers an immediate bgpq4 lookup for a single customer (IPv4 and optionally IPv6).
+// RefreshCustomerIRR triggers an immediate concurrent bgpq4 lookup for both IPv4 (-4) and IPv6 (-6),
+// supporting customers whose single unified AS-SET contains both route and route6 objects.
 func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]irr.FetchOutcome, error) {
 	cust, err := s.repo.GetCustomer(ctx, customerID)
 	if err != nil {
@@ -172,32 +173,26 @@ func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]
 		TimeoutSec:     parsePositiveInt(settings["irr_cmd_timeout_sec"], 45),
 	}
 
-	afs := []int{4}
-	if strings.TrimSpace(cust.AsSetV6) != "" {
-		afs = append(afs, 6)
-	} else {
-		peers, _ := s.repo.ListPeers(ctx, repository.PeerFilter{CustomerID: cust.ID})
-		for _, p := range peers {
-			if p.AddressFamily == 6 {
-				afs = append(afs, 6)
-				break
-			}
-		}
-	}
-
-	var results []irr.FetchOutcome
-	for _, af := range afs {
+	var jobs []irr.JobSpec
+	for _, af := range []int{4, 6} {
 		prevCount := 0
 		if snap, _ := s.repo.GetIRRSnapshot(ctx, cust.ID, af); snap != nil {
 			prevCount = snap.PrefixCount
 		}
-		oc := s.irrEngine.FetchCustomer(ctx, cust, af, prevCount, opts)
-		results = append(results, oc)
+		jobs = append(jobs, irr.JobSpec{
+			Customer:        *cust,
+			AddressFamily:   af,
+			PrevPrefixCount: prevCount,
+		})
+	}
+
+	results := s.irrEngine.FetchBatch(ctx, jobs, opts)
+	for _, oc := range results {
 		if oc.BlockedOverwrite {
-			_ = s.repo.SaveBlockedIRRSnapshot(ctx, cust.ID, af, oc.QueryTarget, oc.Status, oc.ErrorMessage)
+			_ = s.repo.SaveBlockedIRRSnapshot(ctx, cust.ID, oc.AddressFamily, oc.QueryTarget, oc.Status, oc.ErrorMessage)
 		} else {
 			_, _, _, _ = s.repo.SaveValidIRRSnapshot(
-				ctx, cust.ID, af, oc.QueryTarget, oc.PrefixCount, oc.CanonicalText, oc.SHA256, oc.Status, oc.ErrorMessage, keep,
+				ctx, cust.ID, oc.AddressFamily, oc.QueryTarget, oc.PrefixCount, oc.CanonicalText, oc.SHA256, oc.Status, oc.ErrorMessage, keep,
 			)
 		}
 	}
@@ -209,7 +204,7 @@ func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]
 	return results, nil
 }
 
-// PeerSpecRequest represents the payload for previewing, creating (including multi-router batch), or updating a BGP Peer.
+// PeerSpecRequest represents the payload for previewing, creating (including multi-router & dual-stack batch), or updating a BGP Peer.
 type PeerSpecRequest struct {
 	CustomerID         uint64   `json:"customer_id"`
 	RouterID           uint64   `json:"router_id"`
@@ -218,17 +213,23 @@ type PeerSpecRequest struct {
 	LogicalSystem      string   `json:"logical_system"`
 	RoutingInstance    string   `json:"routing_instance"`
 	AddressFamily      int      `json:"address_family"`
+	DualStack          bool     `json:"dual_stack"` // Provision both IPv4 (inet) and IPv6 (inet6) Peers in one submission
 	DestTag            string   `json:"dest_tag"`
 	BGPGroupName       string   `json:"bgp_group_name"`
+	BGPGroupNameV6     string   `json:"bgp_group_name_v6"`
 	NeighborIP         string   `json:"neighbor_ip"`
 	LocalIPCIDR        string   `json:"local_ip_cidr"`
+	NeighborIPV6       string   `json:"neighbor_ip_v6"`
+	LocalIPCIDRV6      string   `json:"local_ip_cidr_v6"`
 	InterfaceName      string   `json:"interface_name"`
 	VLANUnit           int      `json:"vlan_unit"`
 	PrefixListName     string   `json:"prefix_list_name"`
+	PrefixListNameV6   string   `json:"prefix_list_name_v6"`
 	PolicyInName       string   `json:"policy_in_name"`
 	PolicyOutName      string   `json:"policy_out_name"`
 	ExportRouteMode    string   `json:"export_route_mode"`
 	BGPPrefixLimit     int      `json:"bgp_prefix_limit"`
+	BGPPrefixLimitV6   int      `json:"bgp_prefix_limit_v6"`
 	MD5Key             string   `json:"md5_key"`
 	RTBHCommunityName  string   `json:"rtbh_community_name"`
 	CommunityIDs       []uint64 `json:"community_ids"`
@@ -240,15 +241,64 @@ type PeerSpecRequest struct {
 
 // PeerPreviewResponse returns rendered Junos turn-up config, naming suggestions, and prefix recommendations.
 type PeerPreviewResponse struct {
-	Naming                 template.NamingSuggestions `json:"naming"`
-	RecommendedPrefixLimit int                        `json:"recommended_prefix_limit"`
-	IRRPrefixCount         int                        `json:"irr_prefix_count"`
-	RenderedConfigText     string                     `json:"rendered_config_text"`
-	SelectedCommunities    []model.SelectedCommunityItem `json:"selected_communities"`
+	Naming                   template.NamingSuggestions    `json:"naming"`
+	NamingV6                 *template.NamingSuggestions   `json:"naming_v6,omitempty"`
+	RecommendedPrefixLimit   int                           `json:"recommended_prefix_limit"`
+	IRRPrefixCount           int                           `json:"irr_prefix_count"`
+	RecommendedPrefixLimitV6 int                           `json:"recommended_prefix_limit_v6,omitempty"`
+	IRRPrefixCountV6         int                           `json:"irr_prefix_count_v6,omitempty"`
+	RenderedConfigText       string                        `json:"rendered_config_text"`
+	SelectedCommunities      []model.SelectedCommunityItem `json:"selected_communities"`
 }
 
-// BuildPeerConfig renders a standardized Junos BGP Peer configuration from Web selections and live/cached IRR prefixes.
+// BuildPeerConfig renders a standardized Junos BGP Peer configuration (single-stack or combined dual-stack)
+// from Web selections and live/cached IRR prefixes.
 func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, routerName string, existingMD5Plain string) (*PeerPreviewResponse, error) {
+	if req.DualStack {
+		if req.RefreshIRRFirst {
+			_, _ = s.RefreshCustomerIRR(ctx, req.CustomerID)
+		}
+		v4Req := req
+		v4Req.DualStack = false
+		v4Req.AddressFamily = 4
+		v4Req.RefreshIRRFirst = false
+		v4Preview, err := s.BuildPeerConfig(ctx, v4Req, routerName, existingMD5Plain)
+		if err != nil {
+			return nil, err
+		}
+
+		v6Req := req
+		v6Req.DualStack = false
+		v6Req.AddressFamily = 6
+		v6Req.RefreshIRRFirst = false
+		v6Req.NeighborIP = req.NeighborIPV6
+		v6Req.LocalIPCIDR = req.LocalIPCIDRV6
+		v6Req.BGPPrefixLimit = req.BGPPrefixLimitV6
+		v6Req.PrefixListName = req.PrefixListNameV6
+		v6Req.BGPGroupName = req.BGPGroupNameV6
+		v6Req.PolicyInName = ""
+		v6Req.PolicyOutName = ""
+		v6Preview, err := s.BuildPeerConfig(ctx, v6Req, routerName, existingMD5Plain)
+		if err != nil {
+			return nil, err
+		}
+
+		combined := fmt.Sprintf(
+			"/* ==================== [1/2] IPv4 Unicast (inet) Session ==================== */\n%s\n/* ==================== [2/2] IPv6 Unicast (inet6) Session ==================== */\n%s",
+			v4Preview.RenderedConfigText, v6Preview.RenderedConfigText,
+		)
+		return &PeerPreviewResponse{
+			Naming:                   v4Preview.Naming,
+			NamingV6:                 &v6Preview.Naming,
+			RecommendedPrefixLimit:   v4Preview.RecommendedPrefixLimit,
+			IRRPrefixCount:           v4Preview.IRRPrefixCount,
+			RecommendedPrefixLimitV6: v6Preview.RecommendedPrefixLimit,
+			IRRPrefixCountV6:         v6Preview.IRRPrefixCount,
+			RenderedConfigText:       combined,
+			SelectedCommunities:      v4Preview.SelectedCommunities,
+		}, nil
+	}
+
 	cust, err := s.repo.GetCustomer(ctx, req.CustomerID)
 	if err != nil {
 		return nil, fmt.Errorf("customer not found: %w", err)
@@ -363,7 +413,8 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 	}, nil
 }
 
-// CreatePeers provisions one or multiple BGP Peers (supporting multi-router selection) and archives their full BGP configs.
+// CreatePeers provisions one or multiple BGP Peers (supporting multi-router & dual-stack IPv4+IPv6 selection)
+// and archives their full BGP configs.
 func (s *Service) CreatePeers(ctx context.Context, req PeerSpecRequest) ([]model.Peer, error) {
 	targetRouters := req.RouterIDs
 	if len(targetRouters) == 0 && req.RouterID > 0 {
@@ -372,6 +423,47 @@ func (s *Service) CreatePeers(ctx context.Context, req PeerSpecRequest) ([]model
 	if len(targetRouters) == 0 {
 		return nil, errors.New("at least one target router_id is required")
 	}
+
+	if req.DualStack {
+		if strings.TrimSpace(req.NeighborIP) == "" {
+			return nil, errors.New("neighbor_ip (IPv4) is required for dual-stack provisioning")
+		}
+		if strings.TrimSpace(req.NeighborIPV6) == "" {
+			return nil, errors.New("neighbor_ip_v6 (IPv6) is required for dual-stack provisioning")
+		}
+		if req.RefreshIRRFirst {
+			_, _ = s.RefreshCustomerIRR(ctx, req.CustomerID)
+			req.RefreshIRRFirst = false
+		}
+
+		v4Req := req
+		v4Req.DualStack = false
+		v4Req.AddressFamily = 4
+		v4Req.CustomConfigText = ""
+		v4Peers, err := s.CreatePeers(ctx, v4Req)
+		if err != nil {
+			return nil, err
+		}
+
+		v6Req := req
+		v6Req.DualStack = false
+		v6Req.AddressFamily = 6
+		v6Req.NeighborIP = req.NeighborIPV6
+		v6Req.LocalIPCIDR = req.LocalIPCIDRV6
+		v6Req.BGPPrefixLimit = req.BGPPrefixLimitV6
+		v6Req.PrefixListName = req.PrefixListNameV6
+		v6Req.BGPGroupName = req.BGPGroupNameV6
+		v6Req.PolicyInName = ""
+		v6Req.PolicyOutName = ""
+		v6Req.CustomConfigText = ""
+		v6Peers, err := s.CreatePeers(ctx, v6Req)
+		if err != nil {
+			return nil, err
+		}
+
+		return append(v4Peers, v6Peers...), nil
+	}
+
 	if strings.TrimSpace(req.NeighborIP) == "" {
 		return nil, errors.New("neighbor_ip is required")
 	}

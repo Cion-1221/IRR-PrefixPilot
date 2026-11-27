@@ -29,9 +29,9 @@ Pre-compiled **backend server binaries** (`irr-prefixpilot-linux-amd64` / `arm64
 
 ## 1. Core Capabilities
 
-* **Pure IRR Driven (`bgpq4`)**: Queries customer `AS-SET` (or automatically falls back to `AS<ASN>`), supports `-A` subnet aggregation and static extra prefixes, and enforces **empty-list**, **per-customer ceiling (`1K–15K+`)**, and **sudden drop-ratio (`drop_guard_pct`)** safety guardrails.
+* **Pure IRR Driven (`bgpq4` Dual-Stack IPv4 + IPv6)**: Supports unified single-`AS-SET` customers (automatically running both `bgpq4 -4` and `bgpq4 -6` against the customer's `AS-SET`, optional IPv6 override `AS-SET`, or `AS<ASN>` fallback), `-A` subnet aggregation, static extra prefixes, and **empty-list**, **per-customer ceiling (`1K–15K+`)**, and **sudden drop-ratio (`drop_guard_pct`)** safety guardrails.
 * **Web-Defined Dictionaries**: Dynamically define Border Routers, custom `logical-systems`, custom `routing-instances`, BGP Communities, and IPT Product Profiles in the Web UI (or import them in 1 click from live routers via read-only NETCONF `Scan Dict`).
-* **4-Step BGP Peer Turn-Up Wizard & Config Vault**: Point-and-click assembly of hardened Junos `set` configurations (eliminating `0.0.0.0/0` placeholders, enforcing RTBH `next-hop discard`, fixing `then next term` policy fallthrough, and archiving each Peer's full BGP config permanently).
+* **4-Step BGP Peer Turn-Up Wizard & Config Vault**: Single-stack (`inet` / `inet6`) or **1-click Dual-Stack (`IPv4 + IPv6`)** Peer provisioning across single or multi-homed routers; point-and-click assembly of hardened Junos `set` configurations (eliminating `0.0.0.0/0` / `::/0` placeholders, enforcing RTBH `next-hop discard`, fixing `then next term` policy fallthrough, and archiving each Peer's full BGP config permanently).
 * **Three Sync Modes & Dual-Track Oxidized History**: Per-Peer `observe_only`, `manual_approve`, and `auto_apply` modes; independent rolling revision history (`N` versions) for both `bgpq4` snapshots and live router `prefix-list` states; virtualized 10K-line **Monaco DiffEditor** with **Light / Dark / Auto** themes and 1-click NETCONF rollback.
 * **Zero-Impact Junos NETCONF Push**: Kernel-restricted login class + `<lock-configuration/>` exclusive lock + `replace:` stanza update + rollback diff scope assertion + `commit check` + batched `commit synchronize`.
 
@@ -386,10 +386,10 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
    - Click **Collect** to snapshot all live `prefix-list` configurations currently on the router.
 
 3. **Onboard Customers (`Customers & IRR`)**
-   - Add each downstream customer (`Customer Code`, `ASN`, optional `AS-SET`, and `Max Prefixes` ceiling), then click **Query bgpq4** to generate the initial `v1` IRR snapshot.
+   - Add each downstream customer (`Customer Code`, `ASN`, unified `Primary AS-SET` for IPv4+IPv6 or optional separate `IPv6 AS-SET Override`, and `Max Prefixes` ceilings), then click **Query v4+v6** to populate both IPv4 and IPv6 IRR snapshots concurrently.
 
 4. **Provision Peers & Execute Phased Cutover (`Peers & Config Vault`)**
-   - Launch **New Customer Peer Wizard**: select target Router(s), pick `Logical-System` & `Routing-Instance` from the dropdowns, check desired inbound BGP Communities, preview/copy the hardened Junos turn-up `set` commands (for new peers), and save.
+   - Launch **New Customer Peer Wizard**: select target Router(s), choose **IPv4 Only**, **IPv6 Only**, or **Dual-Stack (`IPv4 + IPv6`)**, pick `Logical-System` & `Routing-Instance` from the dropdowns, check desired inbound BGP Communities, preview/copy the hardened Junos turn-up `set` commands, and save.
    - **Recommended 3-Stage Live Cutover**:
      1. **Stage 1 (`observe_only`)**: Keep existing peers in `observe_only` first; review live diffs in **Diff & Approvals** without pushing any changes to routers.
      2. **Stage 2 (`manual_approve`)**: Switch verified peers to `manual_approve`; approve change tickets in the **Monaco Diff Console** to push atomic NETCONF updates.

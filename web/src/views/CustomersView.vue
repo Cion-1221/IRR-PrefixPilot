@@ -207,8 +207,8 @@ onMounted(loadCustomers)
       <div>
         <h2 style="margin: 0; font-size: 20px">Customers &amp; IRR (`bgpq4`) History</h2>
         <p style="margin: 4px 0 0; color: var(--text-muted); font-size: 13px">
-          Configure customer ASN &amp; optional AS-SETs (falls back automatically to <code>AS&lt;ASN&gt;</code>),
-          per-customer ceilings, and inspect historical <code>bgpq4</code> revisions
+          Supports unified Dual-Stack <code>AS-SET</code> objects (automatically queries both <code>bgpq4 -4</code> &amp;
+          <code>bgpq4 -6</code>, or falls back to <code>AS&lt;ASN&gt;</code>), per-AF ceilings, and historical revisions
         </p>
       </div>
       <button v-if="canWrite" class="btn btn-primary btn-sm" @click="openNewCustomer">
@@ -223,8 +223,9 @@ onMounted(loadCustomers)
           <tr>
             <th>Customer Code</th>
             <th>ASN</th>
-            <th>IRR Query Target</th>
-            <th>Latest IPv4 (`bgpq4`)</th>
+            <th>IRR Query Target (v4 &amp; v6)</th>
+            <th>Latest IPv4 (`bgpq4 -4`)</th>
+            <th>Latest IPv6 (`bgpq4 -6`)</th>
             <th>Safeguards</th>
             <th>Status</th>
             <th>Actions</th>
@@ -232,7 +233,7 @@ onMounted(loadCustomers)
         </thead>
         <tbody>
           <tr v-if="!customers.length">
-            <td colspan="7" style="text-align: center; padding: 26px; color: var(--text-muted)">
+            <td colspan="8" style="text-align: center; padding: 26px; color: var(--text-muted)">
               No customers registered yet. Click "Add Customer" to onboard a downstream BGP customer.
             </td>
           </tr>
@@ -243,25 +244,58 @@ onMounted(loadCustomers)
             </td>
             <td class="mono">AS{{ c.asn }}</td>
             <td class="mono">
-              <span v-if="c.as_set_v4">{{ c.as_set_v4 }}</span>
-              <span v-else class="badge badge-neutral">Auto: AS{{ c.asn }}</span>
+              <template v-if="c.as_set_v6 && c.as_set_v6 !== c.as_set_v4">
+                <div>v4: {{ c.as_set_v4 || `AS${c.asn}` }}</div>
+                <div style="font-size: 11.5px; color: var(--text-muted)">v6: {{ c.as_set_v6 }}</div>
+              </template>
+              <template v-else>
+                <span v-if="c.as_set_v4">{{ c.as_set_v4 }}</span>
+                <span v-else class="badge badge-neutral">Auto: AS{{ c.asn }}</span>
+                <span class="badge badge-neutral" style="margin-left: 6px">v4+v6</span>
+              </template>
               <span v-if="c.aggregate_enabled" class="badge badge-info" style="margin-left: 6px">-A</span>
             </td>
             <td>
               <template v-if="getSnap(c, 4)">
-                <strong>{{ getSnap(c, 4).prefix_count }}</strong> prefixes (v{{ getSnap(c, 4).latest_version_no }})
-                <span
-                  class="badge"
-                  style="margin-left: 6px"
-                  :class="getSnap(c, 4).fetch_status === 'ok' ? 'badge-success' : 'badge-warning'"
-                >
-                  {{ getSnap(c, 4).fetch_status }}
-                </span>
+                <template v-if="getSnap(c, 4).latest_version_no === 0 && getSnap(c, 4).fetch_status === 'empty_blocked'">
+                  <span style="color: var(--text-muted)">0 prefixes</span>
+                  <span class="badge badge-neutral" style="margin-left: 6px">no v4 routes</span>
+                </template>
+                <template v-else>
+                  <strong>{{ getSnap(c, 4).prefix_count }}</strong> pfxs (v{{ getSnap(c, 4).latest_version_no }})
+                  <span
+                    class="badge"
+                    style="margin-left: 6px"
+                    :class="getSnap(c, 4).fetch_status === 'ok' ? 'badge-success' : 'badge-warning'"
+                  >
+                    {{ getSnap(c, 4).fetch_status }}
+                  </span>
+                </template>
+              </template>
+              <span v-else style="color: var(--text-muted)">Not queried yet</span>
+            </td>
+            <td>
+              <template v-if="getSnap(c, 6)">
+                <template v-if="getSnap(c, 6).latest_version_no === 0 && getSnap(c, 6).fetch_status === 'empty_blocked'">
+                  <span style="color: var(--text-muted)">0 prefixes</span>
+                  <span class="badge badge-neutral" style="margin-left: 6px">no v6 routes</span>
+                </template>
+                <template v-else>
+                  <strong>{{ getSnap(c, 6).prefix_count }}</strong> pfxs (v{{ getSnap(c, 6).latest_version_no }})
+                  <span
+                    class="badge"
+                    style="margin-left: 6px"
+                    :class="getSnap(c, 6).fetch_status === 'ok' ? 'badge-success' : 'badge-warning'"
+                  >
+                    {{ getSnap(c, 6).fetch_status }}
+                  </span>
+                </template>
               </template>
               <span v-else style="color: var(--text-muted)">Not queried yet</span>
             </td>
             <td class="mono" style="font-size: 12px">
-              Max: {{ c.max_prefixes_v4 }} · DropGuard: {{ c.drop_guard_pct }}%
+              <div>v4 Max: {{ c.max_prefixes_v4 }} · v6 Max: {{ c.max_prefixes_v6 }}</div>
+              <div style="color: var(--text-muted)">DropGuard: {{ c.drop_guard_pct }}%</div>
             </td>
             <td>
               <span class="badge" :class="c.enabled ? 'badge-success' : 'badge-neutral'">
@@ -277,11 +311,15 @@ onMounted(loadCustomers)
                   @click="refreshIRR(c)"
                 >
                   <RefreshCw :size="13" />
-                  <span>{{ busyCustId === c.id ? 'Querying...' : 'Query bgpq4' }}</span>
+                  <span>{{ busyCustId === c.id ? 'Querying...' : 'Query v4+v6' }}</span>
                 </button>
-                <button class="btn btn-sm" @click="openHistory(c, 4)">
+                <button class="btn btn-sm" title="IPv4 bgpq4 Revisions" @click="openHistory(c, 4)">
                   <History :size="13" />
-                  <span>IRR Revisions</span>
+                  <span>v4 Rev</span>
+                </button>
+                <button class="btn btn-sm" title="IPv6 bgpq4 Revisions" @click="openHistory(c, 6)">
+                  <History :size="13" />
+                  <span>v6 Rev</span>
                 </button>
                 <button v-if="canWrite" class="btn btn-sm" @click="openEditCustomer(c)">Edit</button>
                 <button v-if="canWrite" class="btn btn-danger btn-sm" @click="deleteCustomer(c.id)">
@@ -317,12 +355,12 @@ onMounted(loadCustomers)
                 <input v-model.number="custForm.asn" type="number" min="1" class="input mono" required />
               </div>
               <div class="form-field">
-                <label>IPv4 AS-SET (Optional — blank queries AS&lt;ASN&gt;)</label>
-                <input v-model="custForm.as_set_v4" class="input mono" placeholder="AS-ALLCLOUD" />
+                <label>Primary AS-SET (Unified IPv4 + IPv6 — blank queries AS&lt;ASN&gt;)</label>
+                <input v-model="custForm.as_set_v4" class="input mono" placeholder="AS-ALLCLOUD (used for both -4 and -6)" />
               </div>
               <div class="form-field">
-                <label>IPv6 AS-SET (Optional)</label>
-                <input v-model="custForm.as_set_v6" class="input mono" placeholder="AS-ALLCLOUD-V6" />
+                <label>IPv6 AS-SET Override (Leave blank if Primary AS-SET has IPv4+IPv6)</label>
+                <input v-model="custForm.as_set_v6" class="input mono" placeholder="Optional separate v6 AS-SET" />
               </div>
               <div class="form-field">
                 <label>Custom IRR Sources (-S Override)</label>

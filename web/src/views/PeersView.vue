@@ -36,6 +36,8 @@ const editingPeerId = ref<number | null>(null)
 const previewLoading = ref(false)
 const previewData = ref<any>(null)
 
+const sessionStackMode = ref<'v4' | 'v6' | 'dual'>('v4')
+
 const form = ref({
   customer_id: 0,
   router_ids: [] as number[],
@@ -43,17 +45,23 @@ const form = ref({
   logical_system: '',
   routing_instance: '',
   address_family: 4,
+  dual_stack: false,
   dest_tag: '',
   bgp_group_name: '',
+  bgp_group_name_v6: '',
   neighbor_ip: '',
   local_ip_cidr: '',
+  neighbor_ip_v6: '',
+  local_ip_cidr_v6: '',
   interface_name: 'ae2',
   vlan_unit: 0,
   prefix_list_name: '',
+  prefix_list_name_v6: '',
   policy_in_name: '',
   policy_out_name: '',
   export_route_mode: 'full',
   bgp_prefix_limit: 0,
+  bgp_prefix_limit_v6: 0,
   md5_key: '',
   rtbh_community_name: 'COMM-RTBH-ALL',
   community_ids: [] as number[],
@@ -61,6 +69,19 @@ const form = ref({
   enabled: true,
   refresh_irr_first: true,
 })
+
+function onSessionStackModeChange() {
+  if (sessionStackMode.value === 'dual') {
+    form.value.dual_stack = true
+    form.value.address_family = 4
+  } else if (sessionStackMode.value === 'v6') {
+    form.value.dual_stack = false
+    form.value.address_family = 6
+  } else {
+    form.value.dual_stack = false
+    form.value.address_family = 4
+  }
+}
 
 // Config Vault & Logs Modal
 const showVaultModal = ref(false)
@@ -210,6 +231,7 @@ function openNewPeerWizard() {
   editingPeerId.value = null
   wizardStep.value = 1
   previewData.value = null
+  sessionStackMode.value = 'v4'
   form.value = {
     customer_id: customers.value[0]?.id || 0,
     router_ids: routers.value[0] ? [routers.value[0].id] : [],
@@ -217,17 +239,23 @@ function openNewPeerWizard() {
     logical_system: '',
     routing_instance: '',
     address_family: 4,
+    dual_stack: false,
     dest_tag: '',
     bgp_group_name: '',
+    bgp_group_name_v6: '',
     neighbor_ip: '',
     local_ip_cidr: '',
+    neighbor_ip_v6: '',
+    local_ip_cidr_v6: '',
     interface_name: 'ae2',
     vlan_unit: 0,
     prefix_list_name: '',
+    prefix_list_name_v6: '',
     policy_in_name: '',
     policy_out_name: '',
     export_route_mode: 'full',
     bgp_prefix_limit: 0,
+    bgp_prefix_limit_v6: 0,
     md5_key: '',
     rtbh_community_name: rtbhOptions.value[0]?.policy_name || 'COMM-RTBH-ALL',
     community_ids: [],
@@ -242,6 +270,7 @@ function openEditPeer(p: any) {
   editingPeerId.value = p.id
   wizardStep.value = 1
   previewData.value = null
+  sessionStackMode.value = p.address_family === 6 ? 'v6' : 'v4'
   const savedComms = parseJSONArr(p.selected_communities_json)
   form.value = {
     customer_id: p.customer_id,
@@ -250,17 +279,23 @@ function openEditPeer(p: any) {
     logical_system: p.logical_system,
     routing_instance: p.routing_instance,
     address_family: p.address_family,
+    dual_stack: false,
     dest_tag: '',
     bgp_group_name: p.bgp_group_name,
+    bgp_group_name_v6: '',
     neighbor_ip: p.neighbor_ip,
     local_ip_cidr: p.local_ip_cidr,
+    neighbor_ip_v6: '',
+    local_ip_cidr_v6: '',
     interface_name: p.interface_name,
     vlan_unit: p.vlan_unit,
     prefix_list_name: p.prefix_list_name,
+    prefix_list_name_v6: '',
     policy_in_name: p.policy_in_name,
     policy_out_name: p.policy_out_name,
     export_route_mode: p.export_route_mode,
     bgp_prefix_limit: p.bgp_prefix_limit,
+    bgp_prefix_limit_v6: 0,
     md5_key: '',
     rtbh_community_name: p.rtbh_community_name,
     community_ids: savedComms.map((x: any) => x.id),
@@ -287,6 +322,9 @@ async function generatePreview() {
     })
     if (!form.value.bgp_prefix_limit && previewData.value?.recommended_prefix_limit) {
       form.value.bgp_prefix_limit = previewData.value.recommended_prefix_limit
+    }
+    if (form.value.dual_stack && !form.value.bgp_prefix_limit_v6 && previewData.value?.recommended_prefix_limit_v6) {
+      form.value.bgp_prefix_limit_v6 = previewData.value.recommended_prefix_limit_v6
     }
     wizardStep.value = 4
   } catch (err: any) {
@@ -597,8 +635,18 @@ onMounted(loadAll)
                 </select>
               </div>
               <div class="form-field">
-                <label>Address Family</label>
-                <select v-model.number="form.address_family" class="select">
+                <label>{{ editingPeerId ? 'Address Family' : 'Session Stack Mode (IPv4 / IPv6 / Dual-Stack)' }}</label>
+                <select
+                  v-if="!editingPeerId"
+                  v-model="sessionStackMode"
+                  class="select"
+                  @change="onSessionStackModeChange"
+                >
+                  <option value="v4">IPv4 Unicast Only (inet)</option>
+                  <option value="v6">IPv6 Unicast Only (inet6)</option>
+                  <option value="dual">Dual-Stack: Both IPv4 + IPv6 Peers (Shared AS-SET)</option>
+                </select>
+                <select v-else v-model.number="form.address_family" class="select">
                   <option :value="4">IPv4 Unicast (inet)</option>
                   <option :value="6">IPv6 Unicast (inet6)</option>
                 </select>
@@ -625,13 +673,32 @@ onMounted(loadAll)
 
             <div class="form-grid">
               <div class="form-field">
-                <label>Neighbor IP Address *</label>
-                <input v-model="form.neighbor_ip" class="input mono" placeholder="10.1.10.151" required />
+                <label>{{ form.dual_stack ? 'IPv4 Neighbor IP Address *' : form.address_family === 6 ? 'IPv6 Neighbor IP Address *' : 'Neighbor IP Address *' }}</label>
+                <input
+                  v-model="form.neighbor_ip"
+                  class="input mono"
+                  :placeholder="form.address_family === 6 && !form.dual_stack ? '2001:db8:ffff::2' : '10.1.10.151'"
+                  required
+                />
               </div>
               <div class="form-field">
-                <label>Local Interface CIDR</label>
-                <input v-model="form.local_ip_cidr" class="input mono" placeholder="10.1.10.150/31" />
+                <label>{{ form.dual_stack ? 'Local IPv4 Interface CIDR' : 'Local Interface CIDR' }}</label>
+                <input
+                  v-model="form.local_ip_cidr"
+                  class="input mono"
+                  :placeholder="form.address_family === 6 && !form.dual_stack ? '2001:db8:ffff::1/127' : '10.1.10.150/31'"
+                />
               </div>
+              <template v-if="form.dual_stack">
+                <div class="form-field">
+                  <label>IPv6 Neighbor IP Address *</label>
+                  <input v-model="form.neighbor_ip_v6" class="input mono" placeholder="2001:db8:ffff::2" required />
+                </div>
+                <div class="form-field">
+                  <label>Local IPv6 Interface CIDR</label>
+                  <input v-model="form.local_ip_cidr_v6" class="input mono" placeholder="2001:db8:ffff::1/127" />
+                </div>
+              </template>
               <div class="form-field">
                 <label>Interface Name (IFD)</label>
                 <input v-model="form.interface_name" class="input mono" placeholder="ae2" />
@@ -644,7 +711,7 @@ onMounted(loadAll)
                 <label>Outbound Export Route Mode</label>
                 <select v-model="form.export_route_mode" class="select">
                   <option value="full">Full Table (/8-/24 or /16-/48)</option>
-                  <option value="default_only">Default Route Only (0.0.0.0/0)</option>
+                  <option value="default_only">Default Route Only (0.0.0.0/0 or ::/0)</option>
                   <option value="full_and_default">Full Table + Default Route</option>
                 </select>
               </div>
@@ -657,8 +724,12 @@ onMounted(loadAll)
                 </select>
               </div>
               <div class="form-field">
-                <label>BGP Prefix-Limit Max (0 = Auto 1.5x IRR)</label>
+                <label>{{ form.dual_stack ? 'IPv4 BGP Prefix-Limit (0 = Auto 1.5x v4 IRR)' : 'BGP Prefix-Limit Max (0 = Auto 1.5x IRR)' }}</label>
                 <input v-model.number="form.bgp_prefix_limit" type="number" class="input mono" />
+              </div>
+              <div v-if="form.dual_stack" class="form-field">
+                <label>IPv6 BGP Prefix-Limit (0 = Auto 1.5x v6 IRR)</label>
+                <input v-model.number="form.bgp_prefix_limit_v6" type="number" class="input mono" />
               </div>
               <div class="form-field">
                 <label>Optional BGP MD5 Password</label>
@@ -668,13 +739,23 @@ onMounted(loadAll)
 
             <div class="form-grid">
               <div class="form-field">
-                <label>Custom Prefix-List Name (Blank = Auto Standard Name)</label>
+                <label>{{ form.dual_stack ? 'Custom IPv4 Prefix-List Name (Blank = Auto)' : 'Custom Prefix-List Name (Blank = Auto Standard Name)' }}</label>
                 <input v-model="form.prefix_list_name" class="input mono" placeholder="Auto-generated" />
               </div>
               <div class="form-field">
-                <label>Custom BGP Group Name (Blank = Auto)</label>
+                <label>{{ form.dual_stack ? 'Custom IPv4 BGP Group Name (Blank = Auto)' : 'Custom BGP Group Name (Blank = Auto)' }}</label>
                 <input v-model="form.bgp_group_name" class="input mono" placeholder="Auto-generated" />
               </div>
+              <template v-if="form.dual_stack">
+                <div class="form-field">
+                  <label>Custom IPv6 Prefix-List Name (Blank = Auto -V6)</label>
+                  <input v-model="form.prefix_list_name_v6" class="input mono" placeholder="Auto-generated (-V6)" />
+                </div>
+                <div class="form-field">
+                  <label>Custom IPv6 BGP Group Name (Blank = Auto -V6)</label>
+                  <input v-model="form.bgp_group_name_v6" class="input mono" placeholder="Auto-generated (-V6)" />
+                </div>
+              </template>
             </div>
           </div>
 
@@ -713,13 +794,21 @@ onMounted(loadAll)
           <!-- STEP 4 -->
           <div v-if="wizardStep === 4" style="display: flex; flex-direction: column; gap: 12px">
             <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px">
-              <div style="display: flex; gap: 10px; align-items: center">
+              <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
                 <span class="badge badge-info mono">
-                  IRR Prefixes Loaded: {{ previewData?.irr_prefix_count ?? 0 }}
+                  {{ form.dual_stack ? 'IPv4 IRR Prefixes' : 'IRR Prefixes Loaded' }}: {{ previewData?.irr_prefix_count ?? 0 }}
                 </span>
                 <span class="badge badge-success mono">
-                  Recommended Prefix-Limit: {{ previewData?.recommended_prefix_limit ?? 100 }}
+                  {{ form.dual_stack ? 'IPv4 Limit' : 'Recommended Limit' }}: {{ previewData?.recommended_prefix_limit ?? 100 }}
                 </span>
+                <template v-if="form.dual_stack">
+                  <span class="badge badge-info mono">
+                    IPv6 IRR Prefixes: {{ previewData?.irr_prefix_count_v6 ?? 0 }}
+                  </span>
+                  <span class="badge badge-success mono">
+                    IPv6 Limit: {{ previewData?.recommended_prefix_limit_v6 ?? 100 }}
+                  </span>
+                </template>
               </div>
               <div style="display: flex; gap: 8px">
                 <label style="display: flex; align-items: center; gap: 6px; font-size: 12.5px">

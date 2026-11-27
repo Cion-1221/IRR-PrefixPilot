@@ -29,9 +29,9 @@
 
 ## 1. 核心功能概览
 
-* **纯 IRR 驱动（`bgpq4`）**：录入客户 `ASN` 与可选 `AS-SET`（未填 `AS-SET` 自动降级查 `AS<ASN>`），支持 `-A` 连续子网聚合与手工静态补充网段；内置**空列表拦截**、**客户级最大条数熔断（支持 1K~15K+）**、**单次暴跌保护（`drop_guard_pct`）**三重防呆。
+* **纯 IRR 驱动（`bgpq4` 原生 IPv4 + IPv6 双栈）**：完美适配单一统一 `AS-SET` 同时包含 IPv4（`route`）与 IPv6（`route6`）的场景——只需填写一个主 `AS-SET`（也支持可选独立 IPv6 `AS-SET` 覆盖，或未填时自动降级查 `AS<ASN>`），系统自动并发执行 `bgpq4 -4` 与 `bgpq4 -6`；支持 `-A` 连续子网聚合、手工补充网段，以及**空列表拦截**、**客户级最大条数熔断（支持 1K~15K+）**、**单次暴跌保护（`drop_guard_pct`）**三重防呆。
 * **全字典化点选配置**：支持在 Web 端自定义多台边界 Router、`logical-systems`、`routing-instances`、BGP Communities 与产品线预设（亦支持通过只读 NETCONF `Scan Dict` 从现网路由器一键扫描导入）。
-* **四步 BGP Peer 开局向导与永久归档**：下拉选择 Router / LSYS / VR 并勾选 Community，一键渲染加固后的标准 Junos `set` 开局配置（杜绝 `0.0.0.0/0` 临时裸奔、强制黑洞 `next-hop discard`、消除 `then next term` 穿透漏洞），配置永久保存在对应 Peer 档案中。
+* **四步 BGP Peer 开局向导与永久归档**：支持单栈（`IPv4` / `IPv6`）或**一键双栈（`Dual-Stack: IPv4 + IPv6`）**同时开通并生成两套绑定记录（`PL-C-...` 与 `PL-C-...-V6`）；下拉选择 Router / LSYS / VR 并勾选 Community，一键渲染加固后的标准 Junos `set` 开局配置（杜绝 `0.0.0.0/0` / `::/0` 临时裸奔、强制黑洞 `next-hop discard`、消除 `then next term` 穿透漏洞），配置永久保存在对应 Peer 档案中。
 * **三种同步模式与双轨历史版本库**：每个 Peer 独立设置 `observe_only`（只生成不下发）、`manual_approve`（人工审批下发）、`auto_apply`（自动下发）；同时保留 `bgpq4` 历史版本与路由器实际 `prefix-list` 类 Oxidized 历史版本，集成 **Monaco 万行级虚拟滚动 Diff 对比器**（支持 **Light / Dark / Auto** 三种主题）与一键 NETCONF 回滚。
 * **现网零冲击原子下发**：路由器内核级正则锁死仅允许修改 `PL-*` 前缀表 + NETCONF 独占锁（自动避让人工 CLI 未提交变更）+ `replace:` 局部更新 + 候选 Diff 范围断言 + `commit check` + 分批 `commit synchronize`。
 
@@ -388,10 +388,10 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
    - 点击 **Collect** 采集一次路由器上当前所有的实际 `prefix-list` 作为基准版本。
 
 3. **录入下游客户并拉取 IRR（`Customers & IRR`）**
-   - 点击 **Add Customer** 录入客户简称、客户 `ASN`、选填 `AS-SET` 及该客户的最大前缀条数上限（如普通客户 `500`、云客户 `15000`），点击 **Query bgpq4** 立即拉取生成首个 `bgpq4` 快照版本。
+   - 点击 **Add Customer** 录入客户简称、客户 `ASN`、主 `AS-SET`（若客户一个 `AS-SET` 同时包含 IPv4+IPv6，只需填这一个字段即可；若有单独 IPv6 `AS-SET` 可选填覆盖）及 IPv4/IPv6 最大前缀条数上限，点击 **Query v4+v6** 立即并发拉取生成 IPv4 与 IPv6 快照版本。
 
 4. **配置 Peer 绑定与三阶段零风险割接（`Peers & Config Vault`）**
-   - 点击 **New Customer Peer Wizard**：选择客户与目标 Router（双上联可一次勾选两台） $\rightarrow$ 从下拉框选择目标 `Logical-System` 与 `Routing-Instance` $\rightarrow$ 勾选需要附加的 BGP Communities $\rightarrow$ 预览并持久保存标准开局配置。
+   - 点击 **New Customer Peer Wizard**：选择客户与目标 Router（双上联可一次勾选两台） $\rightarrow$ 选择单栈或 **Dual-Stack（一次同时开通 IPv4 + IPv6 两个 Peer）**，并从下拉框选择目标 `Logical-System` 与 `Routing-Instance` $\rightarrow$ 勾选需要附加的 BGP Communities $\rightarrow$ 预览并持久保存标准开局配置。
    - **推荐现网三步平滑切换**：
      1. **第一阶段（纯观测 `observe_only`）**：存量客户首次录入统一设为 `observe_only`，在 **Diff & Approvals** 面板核对 `bgpq4` 结果与现网实际列表差异，全程零下发。
      2. **第二阶段（人工确认 `manual_approve`）**：核对无误后切为 `manual_approve`，每次前缀更新生成待确认工单，运维在 Monaco Diff 界面审核后点击 **Approve & Push** 原子下发。
