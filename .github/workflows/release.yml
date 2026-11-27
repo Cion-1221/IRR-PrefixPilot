@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   release:
-    name: Build Static Binaries, .deb Package, and Publish GitHub Release
+    name: Build Static Binaries, Web Bundle, .deb Package, and Publish Release
     runs-on: ubuntu-latest
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
@@ -34,6 +34,8 @@ jobs:
         run: |
           npm ci
           npm run build
+          mkdir -p ../dist
+          tar -czf ../dist/irr-prefixpilot-web-dist.tar.gz -C dist .
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -79,6 +81,7 @@ jobs:
           files: |
             dist/irr-prefixpilot-linux-amd64
             dist/irr-prefixpilot-linux-arm64
+            dist/irr-prefixpilot-web-dist.tar.gz
             dist/*.deb
             dist/config.example.yaml
             dist/SHA256SUMS.txt
@@ -87,9 +90,10 @@ jobs:
 
             | File | Description |
             | :--- | :--- |
-            | `irr-prefixpilot_*_amd64.deb` | Debian 13+ / Ubuntu 24.04+ `.deb` package (auto-installs `bgpq4` & registers `systemd` service) |
+            | `irr-prefixpilot_*_amd64.deb` | Debian 13+ / Ubuntu 24.04+ `.deb` package (includes `systemd` unit + Caddy/Nginx/Apache templates) |
             | `irr-prefixpilot-linux-amd64` | Standalone zero-dependency static binary (Linux x86_64, embedded Web UI) |
             | `irr-prefixpilot-linux-arm64` | Standalone zero-dependency static binary (Linux ARM64, embedded Web UI) |
+            | `irr-prefixpilot-web-dist.tar.gz` | Standalone static Web UI bundle for direct hosting via **Caddy**, **Nginx**, or **Apache** |
             | `config.example.yaml` | Bootstrap configuration template (`/etc/irr-prefixpilot/config.yaml`) |
             | `SHA256SUMS.txt` | SHA-256 checksums for all release artifacts |
 

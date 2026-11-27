@@ -33,6 +33,8 @@ jobs:
         run: |
           npm ci
           npm run build
+          mkdir -p ../dist
+          tar -czf ../dist/irr-prefixpilot-web-dist.tar.gz -C dist .
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -58,16 +60,21 @@ jobs:
           $(go env GOPATH)/bin/nfpm pkg -f deploy/nfpm.yaml -p deb -t dist/
           rm -f dist/irr-prefixpilot
           cp deploy/config.example.yaml dist/config.example.yaml
+          cp deploy/webserver/Caddyfile dist/Caddyfile.example
+          cp deploy/webserver/nginx.conf dist/nginx.conf.example
+          cp deploy/webserver/apache.conf dist/apache.conf.example
           cd dist && sha256sum * > SHA256SUMS.txt
 
-      - name: Upload compiled binaries and .deb package
+      - name: Upload compiled binaries, web bundle, and .deb package
         uses: actions/upload-artifact@v4
         with:
           name: irr-prefixpilot-linux-packages
           path: |
             dist/irr-prefixpilot-linux-amd64
             dist/irr-prefixpilot-linux-arm64
+            dist/irr-prefixpilot-web-dist.tar.gz
             dist/*.deb
             dist/config.example.yaml
+            dist/*.example
             dist/SHA256SUMS.txt
           retention-days: 30

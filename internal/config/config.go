@@ -20,11 +20,13 @@ type Config struct {
 	Runtime  RuntimeConfig  `yaml:"runtime"`
 }
 
-// ServerConfig configures the HTTP API & embedded Web listener.
+// ServerConfig configures the HTTP API, reverse-proxy trust, and embedded Web listener.
 type ServerConfig struct {
-	Listen          string `yaml:"listen"`
-	ReadTimeoutSec  int    `yaml:"read_timeout_sec"`
-	WriteTimeoutSec int    `yaml:"write_timeout_sec"`
+	Listen           string   `yaml:"listen"`
+	ReadTimeoutSec   int      `yaml:"read_timeout_sec"`
+	WriteTimeoutSec  int      `yaml:"write_timeout_sec"`
+	TrustedProxies   []string `yaml:"trusted_proxies"`
+	ServeEmbeddedWeb *bool    `yaml:"serve_embedded_web"`
 }
 
 // DatabaseConfig configures PostgreSQL, MySQL, MariaDB, or SQLite (for local dev/testing).
@@ -51,11 +53,14 @@ type RuntimeConfig struct {
 
 // Default returns safe baseline bootstrap defaults.
 func Default() Config {
+	serveEmbedded := true
 	return Config{
 		Server: ServerConfig{
-			Listen:          "0.0.0.0:8080",
-			ReadTimeoutSec:  30,
-			WriteTimeoutSec: 60,
+			Listen:           "0.0.0.0:8080",
+			ReadTimeoutSec:   30,
+			WriteTimeoutSec:  180,
+			TrustedProxies:   []string{"127.0.0.1", "::1"},
+			ServeEmbeddedWeb: &serveEmbedded,
 		},
 		Database: DatabaseConfig{
 			Driver:       "postgres",
@@ -107,6 +112,20 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v, ok := getEnvInt("IPP_SERVER_WRITE_TIMEOUT_SEC"); ok {
 		cfg.Server.WriteTimeoutSec = v
+	}
+	if v := getEnv("IPP_SERVER_TRUSTED_PROXIES"); v != "" {
+		parts := strings.Split(v, ",")
+		proxies := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if tp := strings.TrimSpace(p); tp != "" {
+				proxies = append(proxies, tp)
+			}
+		}
+		cfg.Server.TrustedProxies = proxies
+	}
+	if v := getEnv("IPP_SERVER_SERVE_EMBEDDED_WEB"); v != "" {
+		b := strings.EqualFold(v, "true") || v == "1"
+		cfg.Server.ServeEmbeddedWeb = &b
 	}
 
 	if v := getEnv("IPP_DATABASE_DRIVER"); v != "" {

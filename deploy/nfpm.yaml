@@ -2,7 +2,7 @@
 name: "irr-prefixpilot"
 arch: "amd64"
 platform: "linux"
-version: "1.1.0"
+version: "1.1.1"
 section: "net"
 priority: "optional"
 maintainer: "Alan <alan.xiao@cionsiu.com>"
@@ -11,6 +11,7 @@ description: |
   Pure IRR (bgpq4) driven prefix-list lifecycle automation, hardened Junos BGP
   turn-up template vault, dual-track Oxidized-style revision history, and
   zero-impact NETCONF synchronization across Global, VR, and LSYS contexts.
+  Supports Caddy, Nginx, Apache, or standalone embedded Web serving.
 vendor: "CION"
 license: "MIT"
 
@@ -28,6 +29,21 @@ contents:
     type: config|noreplace
     file_info:
       mode: 0640
+
+  - src: ./deploy/webserver/Caddyfile
+    dst: /etc/irr-prefixpilot/webserver/Caddyfile
+    file_info:
+      mode: 0644
+
+  - src: ./deploy/webserver/nginx.conf
+    dst: /etc/irr-prefixpilot/webserver/nginx.conf
+    file_info:
+      mode: 0644
+
+  - src: ./deploy/webserver/apache.conf
+    dst: /etc/irr-prefixpilot/webserver/apache.conf
+    file_info:
+      mode: 0644
 
   - src: ./deploy/irr-prefixpilot.service
     dst: /lib/systemd/system/irr-prefixpilot.service

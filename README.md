@@ -116,6 +116,42 @@ sudo systemctl enable --now irr-prefixpilot
 
 ---
 
+## Web Server Deployment (Caddy / Nginx / Apache)
+
+IRR PrefixPilot supports **two flexible web serving topologies** out of the box, with ready-to-use templates in `deploy/webserver/` (also installed to `/etc/irr-prefixpilot/webserver/` by the `.deb` package):
+
+1. **Static Web Hosting + `/api/` Proxy (Recommended for High-Concurrency NOCs)**
+   - Set `server.listen: "127.0.0.1:8080"` (and optionally `server.serve_embedded_web: false`) in `/etc/irr-prefixpilot/config.yaml`.
+   - Extract `irr-prefixpilot-web-dist.tar.gz` into `/var/www/irr-prefixpilot`:
+     ```bash
+     sudo mkdir -p /var/www/irr-prefixpilot
+     sudo tar -xzf irr-prefixpilot-web-dist.tar.gz -C /var/www/irr-prefixpilot
+     ```
+   - Configure your preferred web server using our hardened templates (pre-configured with HTML5 SPA fallback, `worker-src 'self' blob:` CSP for Monaco DiffEditor WebWorkers, `X-Forwarded-For` real-IP forwarding, and `180s` upstream timeouts for Junos `commit synchronize`):
+     - **Caddy v2** (`deploy/webserver/Caddyfile`):
+       ```bash
+       sudo cp deploy/webserver/Caddyfile /etc/caddy/Caddyfile
+       sudo systemctl reload caddy
+       ```
+     - **Nginx** (`deploy/webserver/nginx.conf`):
+       ```bash
+       sudo cp deploy/webserver/nginx.conf /etc/nginx/sites-available/irr-prefixpilot.conf
+       sudo ln -sf /etc/nginx/sites-available/irr-prefixpilot.conf /etc/nginx/sites-enabled/
+       sudo nginx -t && sudo systemctl reload nginx
+       ```
+     - **Apache 2.4+** (`deploy/webserver/apache.conf`):
+       ```bash
+       sudo a2enmod proxy proxy_http headers rewrite deflate
+       sudo cp deploy/webserver/apache.conf /etc/apache2/sites-available/irr-prefixpilot.conf
+       sudo a2ensite irr-prefixpilot.conf && sudo systemctl reload apache2
+       ```
+
+2. **Pure TLS Reverse Proxy to Embedded Single Binary**
+   - Keep `server.serve_embedded_web: true` and `server.listen: "127.0.0.1:8080"` in `config.yaml`, and point Caddy / Nginx / Apache directly at `http://127.0.0.1:8080` (commented one-block alternative included in each config template).
+   - If your reverse proxy runs on a separate machine, add its internal IP/CIDR to `server.trusted_proxies` (or `IPP_SERVER_TRUSTED_PROXIES`) so audit logs record accurate client IPs.
+
+---
+
 ## Junos Router Least-Privilege Account Setup
 
 Create a dedicated restricted login class on each Juniper MX router so the automation daemon can **only** modify `prefix-list PL-*` objects at the Junos kernel level:

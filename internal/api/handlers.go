@@ -33,6 +33,12 @@ type Server struct {
 func NewServer(cfg *config.Config, svc *service.Service, cipher *crypto.Cipher, webDistFS fs.FS) *Server {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
+	r.RemoteIPHeaders = []string{"X-Forwarded-For", "X-Real-IP"}
+	if len(cfg.Server.TrustedProxies) > 0 {
+		_ = r.SetTrustedProxies(cfg.Server.TrustedProxies)
+	} else {
+		_ = r.SetTrustedProxies([]string{"127.0.0.1", "::1"})
+	}
 	r.Use(gin.Recovery())
 	r.Use(AccessAndAuditMiddleware(svc.Repo(), svc.Logs()))
 
@@ -144,7 +150,8 @@ func NewServer(cfg *config.Config, svc *service.Service, cipher *crypto.Cipher, 
 		}
 	}
 
-	if webDistFS != nil {
+	serveEmbedded := cfg.Server.ServeEmbeddedWeb == nil || *cfg.Server.ServeEmbeddedWeb
+	if webDistFS != nil && serveEmbedded {
 		s.mountEmbeddedSPA(webDistFS)
 	}
 	return s

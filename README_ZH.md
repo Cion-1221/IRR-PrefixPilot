@@ -108,6 +108,42 @@ sudo systemctl enable --now irr-prefixpilot
 
 ---
 
+## Web 服务器接入指南（Caddy / Nginx / Apache）
+
+系统同时支持 **“外部 Web 服务器托管静态前端 + 反向代理 `/api/`”** 与 **“单二进制内嵌前端 + 纯反向代理”** 两种部署架构，生产级配置模板位于 `deploy/webserver/`（安装 `.deb` 包后亦自动释放至 `/etc/irr-prefixpilot/webserver/`）：
+
+1. **方式 A：静态分离托管模式（推荐生产环境使用）**
+   - 在 `/etc/irr-prefixpilot/config.yaml` 中将 `server.listen` 设为 `"127.0.0.1:8080"`（可选将 `serve_embedded_web` 设为 `false`）。
+   - 将 Release 中的 `irr-prefixpilot-web-dist.tar.gz` 解压至 `/var/www/irr-prefixpilot`：
+     ```bash
+     sudo mkdir -p /var/www/irr-prefixpilot
+     sudo tar -xzf irr-prefixpilot-web-dist.tar.gz -C /var/www/irr-prefixpilot
+     ```
+   - 任选以下任一主流 Web 服务器加载对应配置（均已内置 SPA 路由回退、`Monaco DiffEditor` 所需的 `worker-src 'self' blob:` CSP 安全头、真实客户端 IP 透传以及适配万行前缀 `commit synchronize` 的 `180s` 代理超时）：
+     - **Caddy v2**（`deploy/webserver/Caddyfile`）：
+       ```bash
+       sudo cp deploy/webserver/Caddyfile /etc/caddy/Caddyfile
+       sudo systemctl reload caddy
+       ```
+     - **Nginx**（`deploy/webserver/nginx.conf`）：
+       ```bash
+       sudo cp deploy/webserver/nginx.conf /etc/nginx/sites-available/irr-prefixpilot.conf
+       sudo ln -sf /etc/nginx/sites-available/irr-prefixpilot.conf /etc/nginx/sites-enabled/
+       sudo nginx -t && sudo systemctl reload nginx
+       ```
+     - **Apache 2.4+**（`deploy/webserver/apache.conf`）：
+       ```bash
+       sudo a2enmod proxy proxy_http headers rewrite deflate
+       sudo cp deploy/webserver/apache.conf /etc/apache2/sites-available/irr-prefixpilot.conf
+       sudo a2ensite irr-prefixpilot.conf && sudo systemctl reload apache2
+       ```
+
+2. **方式 B：单二进制内嵌前端 + 纯反向代理模式**
+   - 保持 `serve_embedded_web: true`，在 Caddy / Nginx / Apache 中直接将全站流量代理至 `http://127.0.0.1:8080`（三个模板文件内均附有单行反代配置注释）。
+   - 若 Caddy / Nginx / Apache 与后端不在同一台主机，请将反代服务器内网 IP 加入 `config.yaml` 的 `server.trusted_proxies`（或环境变量 `IPP_SERVER_TRUSTED_PROXIES`），以确保审计日志准确记录真实访问者 IP。
+
+---
+
 ## Juniper MX 路由器最小权限账号配置
 
 在边界路由器上创建专用受限登录类，从 Junos 内核层面锁死仅允许修改 `PL-*` 前缀列表：

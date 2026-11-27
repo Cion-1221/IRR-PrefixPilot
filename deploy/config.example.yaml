@@ -1,13 +1,23 @@
 # // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 # IRR PrefixPilot — Minimal Bootstrap Configuration
-# All dynamic operational parameters (Cron schedules, routers, communities, retention policies)
-# are managed hot in the database via the Web UI without restarting the binary.
+# All dynamic operational parameters (Cron schedules, routers, LSYS/VR/community dictionaries,
+# retention policies) are managed hot in the database via the Web UI without restarting the binary.
 # Every field below can also be overridden via IPP_* environment variables.
 
 server:
+  # When deployed behind Caddy / Nginx / Apache on the same host, bind to "127.0.0.1:8080".
   listen: "0.0.0.0:8080"
   read_timeout_sec: 30
-  write_timeout_sec: 60
+  # Extended write timeout (180s) accommodates synchronous Junos dual-RE `commit synchronize` on 10K+ prefix lists.
+  write_timeout_sec: 180
+  # Trusted reverse-proxy IPs/CIDRs (Caddy / Nginx / Apache) allowed to supply X-Forwarded-For / X-Real-IP headers.
+  trusted_proxies:
+    - "127.0.0.1"
+    - "::1"
+    # - "10.0.0.5"  # Uncomment if Caddy / Nginx / Apache runs on a separate proxy host
+  # Set to false if Caddy / Nginx / Apache serves static assets directly from /var/www/irr-prefixpilot
+  # and you want the Go process to expose only `/api/*` endpoints.
+  serve_embedded_web: true
 
 database:
   # Supported values: postgres | mysql | mariadb | sqlite
