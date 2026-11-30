@@ -2,6 +2,7 @@
 
 :root,
 [data-theme='light'] {
+  color-scheme: light;
   --bg-canvas: #f1f5f9;
   --bg-surface: #ffffff;
   --bg-elevated: #f8fafc;
@@ -17,10 +18,12 @@
   --accent-hover: #1d4ed8;
   --accent-soft: rgba(37, 99, 235, 0.1);
   --success: #059669;
+  --success-hover: #047857;
   --success-soft: rgba(5, 150, 105, 0.12);
   --warning: #d97706;
   --warning-soft: rgba(217, 119, 6, 0.14);
   --danger: #dc2626;
+  --danger-hover: #b91c1c;
   --danger-soft: rgba(220, 38, 38, 0.12);
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
   --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
@@ -28,6 +31,7 @@
 }
 
 [data-theme='dark'] {
+  color-scheme: dark;
   --bg-canvas: #0b1120;
   --bg-surface: #111827;
   --bg-elevated: #1e293b;
@@ -40,13 +44,15 @@
   --border-subtle: #1e293b;
   --border-strong: #334155;
   --accent: #3b82f6;
-  --accent-hover: #60a5fa;
+  --accent-hover: #2563eb;
   --accent-soft: rgba(59, 130, 246, 0.16);
   --success: #10b981;
+  --success-hover: #059669;
   --success-soft: rgba(16, 185, 129, 0.16);
   --warning: #f59e0b;
   --warning-soft: rgba(245, 158, 11, 0.16);
   --danger: #ef4444;
+  --danger-hover: #dc2626;
   --danger-soft: rgba(239, 68, 68, 0.16);
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
   --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.5);
@@ -150,7 +156,8 @@ pre,
   color: #fff;
 }
 
-.nav-item.router-link-active {
+.nav-item.router-link-active,
+.nav-item.router-link-active:hover {
   background: #2563eb;
   color: var(--text-sidebar-active);
 }
@@ -233,8 +240,10 @@ pre,
   transition: all 0.15s ease;
 }
 
-.btn:hover:not(:disabled) {
+.btn:not(.btn-primary):not(.btn-success):not(.btn-danger):hover:not(:disabled) {
   background: var(--bg-elevated);
+  border-color: var(--text-muted);
+  color: var(--text-primary);
 }
 
 .btn:disabled {
@@ -250,6 +259,8 @@ pre,
 
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: #ffffff;
 }
 
 .btn-success {
@@ -258,10 +269,22 @@ pre,
   color: #ffffff;
 }
 
+.btn-success:hover:not(:disabled) {
+  background: var(--success-hover);
+  border-color: var(--success-hover);
+  color: #ffffff;
+}
+
 .btn-danger {
   background: var(--danger-soft);
   border-color: transparent;
   color: var(--danger);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: var(--danger-hover);
+  border-color: var(--danger-hover);
+  color: #ffffff;
 }
 
 .btn-sm {
@@ -342,6 +365,12 @@ pre,
   color: var(--text-primary);
   font-size: 13.5px;
   outline: none;
+}
+
+.input::placeholder,
+.textarea::placeholder {
+  color: var(--text-muted);
+  opacity: 0.72;
 }
 
 .input:focus,
@@ -442,6 +471,11 @@ pre,
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.tab-btn:not(.active):hover {
+  color: var(--text-primary);
+  background: rgba(148, 163, 184, 0.14);
 }
 
 .tab-btn.active {
