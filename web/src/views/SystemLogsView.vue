@@ -3,17 +3,41 @@
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
 import { computed, onMounted, ref, watch } from 'vue'
-import { CalendarClock, Plus, RefreshCw, Save, Search, Shield, Wifi, X } from 'lucide-vue-next'
+import { useRoute, useRouter } from 'vue-router'
+import {
+  CalendarClock,
+  ChevronRight,
+  ClipboardList,
+  FileText,
+  Plus,
+  RefreshCw,
+  Save,
+  Search,
+  Shield,
+  Sliders,
+  Wifi,
+  X,
+} from 'lucide-vue-next'
 import PaginationBar from '../components/PaginationBar.vue'
 import SearchableSelect from '../components/SearchableSelect.vue'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
 
+const route = useRoute()
+const router = useRouter()
 const { isAdmin } = useAuth()
 const { notify } = useToast()
 
-const activeTab = ref<'settings' | 'logs' | 'audit' | 'users'>('settings')
+type SysTab = 'settings' | 'logs' | 'audit' | 'users'
+const tabRouteMap: Record<SysTab, string> = {
+  settings: '/system/settings',
+  logs: '/system/logs',
+  audit: '/system/audit',
+  users: '/system/users',
+}
+
+const activeTab = ref<SysTab>((route.meta.tab as SysTab) || 'settings')
 const customers = ref<any[]>([])
 
 // Settings state
@@ -47,6 +71,56 @@ const userPage = ref(1)
 const userPageSize = ref(20)
 const showUserModal = ref(false)
 const userForm = ref({ username: '', password: '', role: 'operator' })
+
+const pageMeta = computed(() => {
+  switch (activeTab.value) {
+    case 'logs':
+      return {
+        crumb: 'Rotating Logs',
+        title: 'Rotating Operational Logs',
+        subtitle:
+          'Search and paginate daily rotating peer-sync.log and system.log structured JSON archives across customers and routers',
+      }
+    case 'audit':
+      return {
+        crumb: 'Audit Trail',
+        title: 'Operator Audit Trail',
+        subtitle: 'Immutable audit history of authentication, configuration changes, approvals, and NETCONF pushes',
+      }
+    case 'users':
+      return {
+        crumb: 'RBAC Users',
+        title: 'RBAC User Accounts',
+        subtitle: 'Manage Administrator, Operator, and Read-Only Viewer platform accounts',
+      }
+    default:
+      return {
+        crumb: 'Hot Settings & Cron',
+        title: 'Hot Settings & Cron Schedule',
+        subtitle:
+          'Dynamically configure pipeline Cron schedules, global IRRd & mask parameters, NETCONF Source IP, and log retention without restarting the server',
+      }
+  }
+})
+
+function switchTab(tab: SysTab) {
+  activeTab.value = tab
+  if (route.path !== tabRouteMap[tab]) {
+    router.push(tabRouteMap[tab])
+  }
+}
+
+watch(
+  () => route.meta.tab,
+  (newTab) => {
+    if (!newTab) return
+    const t = newTab as SysTab
+    activeTab.value = t
+    if (t === 'logs') loadLogs()
+    else if (t === 'audit') loadAudit()
+    else if (t === 'users') loadUsers()
+  }
+)
 
 watch([logCustomerCode, logLevelFilter, logKeyword, logType], () => {
   logPage.value = 1
@@ -205,6 +279,8 @@ async function createUser() {
 onMounted(() => {
   loadSettings()
   loadLogs()
+  if (activeTab.value === 'audit') loadAudit()
+  if (activeTab.value === 'users') loadUsers()
 })
 </script>
 
@@ -212,29 +288,61 @@ onMounted(() => {
   <div class="page-stack">
     <div class="page-header">
       <div>
-        <h2 class="page-title">System Configuration, Logs &amp; RBAC</h2>
-        <p class="page-subtitle">
-          Hot-reload Cron schedules, global IRRd &amp; mask parameters, daily <code>.log.YYYY-MM-DD.gz</code> rotation policies, and RBAC accounts
-        </p>
+        <div class="breadcrumb">
+          <router-link to="/system/settings">System &amp; Logs</router-link>
+          <ChevronRight :size="13" />
+          <span>{{ pageMeta.crumb }}</span>
+        </div>
+        <h2 class="page-title">{{ pageMeta.title }}</h2>
+        <p class="page-subtitle">{{ pageMeta.subtitle }}</p>
       </div>
 
-      <div class="tabs">
-        <button class="tab-btn" :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'">
-          Hot Settings &amp; Cron
+      <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+        <button
+          v-if="activeTab === 'settings' && isAdmin"
+          type="button"
+          class="btn btn-primary"
+          :disabled="savingSettings"
+          @click="saveSettings"
+        >
+          <Save :size="15" />
+          <span>{{ savingSettings ? 'Applying...' : 'Save & Hot-Reload Settings' }}</span>
         </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'logs' }" @click="activeTab = 'logs'; loadLogs()">
-          Rotating Logs
+        <button
+          v-else-if="activeTab === 'users' && isAdmin"
+          type="button"
+          class="btn btn-primary"
+          @click="showUserModal = true"
+        >
+          <Plus :size="15" />
+          <span>New User Account</span>
         </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'audit' }" @click="activeTab = 'audit'; loadAudit()">
-          Audit Trail
+      </div>
+    </div>
+
+    <!-- SUB-NAVIGATION BAR -->
+    <div class="filter-bar">
+      <div class="tabs" style="flex-wrap: wrap">
+        <button class="tab-btn" :class="{ active: activeTab === 'settings' }" @click="switchTab('settings')">
+          <Sliders :size="14" />
+          <span>Hot Settings &amp; Cron</span>
+        </button>
+        <button class="tab-btn" :class="{ active: activeTab === 'logs' }" @click="switchTab('logs')">
+          <FileText :size="14" />
+          <span>Rotating Logs</span>
+        </button>
+        <button class="tab-btn" :class="{ active: activeTab === 'audit' }" @click="switchTab('audit')">
+          <ClipboardList :size="14" />
+          <span>Audit Trail</span>
         </button>
         <button
           v-if="isAdmin"
           class="tab-btn"
           :class="{ active: activeTab === 'users' }"
-          @click="activeTab = 'users'; loadUsers()"
+          @click="switchTab('users')"
         >
-          RBAC Users
+          <Shield :size="14" />
+          <span>RBAC Users</span>
         </button>
       </div>
     </div>
@@ -563,17 +671,6 @@ onMounted(() => {
 
     <!-- TAB 4: RBAC USERS (SEARCH + FILTERS + PAGINATION) -->
     <div v-if="activeTab === 'users' && isAdmin" class="card">
-      <div class="card-header-bar">
-        <div class="card-title-block">
-          <strong>Platform RBAC Accounts</strong>
-          <p>Role-based access control across Administrator, Operator, and Read-Only Viewer tiers</p>
-        </div>
-        <button class="btn btn-primary btn-sm" @click="showUserModal = true">
-          <Plus :size="14" />
-          <span>New User Account</span>
-        </button>
-      </div>
-
       <div class="filter-bar" style="margin-bottom: 14px; background: var(--bg-subtle)">
         <div class="search-input-wrap" style="flex: 1; max-width: 280px">
           <Search :size="14" class="search-icon" />

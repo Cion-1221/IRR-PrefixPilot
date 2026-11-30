@@ -746,10 +746,10 @@ code {
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  padding: 16px 18px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 11px;
 }
 
 .form-section-head {
@@ -757,7 +757,7 @@ code {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding-bottom: 10px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -931,11 +931,20 @@ code {
   border-radius: 14px;
   width: 100%;
   max-width: 780px;
-  max-height: 92vh;
+  max-height: calc(100vh - 40px);
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-md);
   overflow: hidden;
+}
+
+.modal-panel > form {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  margin: 0;
 }
 
 .modal-panel.modal-sm {
@@ -956,7 +965,8 @@ code {
 }
 
 .modal-header {
-  padding: 16px 22px;
+  flex-shrink: 0;
+  padding: 14px 22px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   display: flex;
@@ -998,16 +1008,18 @@ code {
 }
 
 .modal-body {
-  padding: 20px 22px;
+  padding: 16px 22px;
   overflow-y: auto;
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
 }
 
 .modal-footer {
-  padding: 14px 22px;
+  flex-shrink: 0;
+  padding: 12px 22px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
   display: flex;
@@ -1018,10 +1030,11 @@ code {
 
 /* 4-Step Wizard Stepper */
 .wizard-stepper {
+  flex-shrink: 0;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-  padding: 12px 22px;
+  padding: 10px 22px;
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border-subtle);
 }

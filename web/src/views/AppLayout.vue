@@ -7,8 +7,10 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   Activity,
   ChevronDown,
+  ClipboardList,
   Database,
   FileCode2,
+  FileText,
   GitBranch,
   GitCompare,
   Globe,
@@ -19,6 +21,7 @@ import {
   Play,
   Server,
   Settings,
+  Shield,
   Sliders,
   Tags,
   Users,
@@ -31,7 +34,7 @@ import { useToast } from '../composables/useToast'
 
 const route = useRoute()
 const router = useRouter()
-const { currentUser, canWrite, clearSession } = useAuth()
+const { currentUser, canWrite, isAdmin, clearSession } = useAuth()
 const { notify } = useToast()
 
 const triggeringSync = ref(false)
@@ -39,6 +42,7 @@ const showPwdModal = ref(false)
 const curPassword = ref('')
 const newPassword = ref('')
 const routersExpanded = ref(true)
+const systemExpanded = ref(true)
 
 const routerSubItems = [
   { to: '/routers/logical-systems', label: 'Logical-Systems', icon: Layers },
@@ -47,14 +51,30 @@ const routerSubItems = [
   { to: '/routers/product-profiles', label: 'Product Profiles', icon: Sliders },
 ]
 
+const systemSubItems = computed(() => {
+  const items = [
+    { to: '/system/settings', label: 'Hot Settings & Cron', icon: Sliders },
+    { to: '/system/logs', label: 'Rotating Logs', icon: FileText },
+    { to: '/system/audit', label: 'Audit Trail', icon: ClipboardList },
+  ]
+  if (isAdmin.value) {
+    items.push({ to: '/system/users', label: 'RBAC Users', icon: Shield })
+  }
+  return items
+})
+
 const isRoutersRootActive = computed(() => route.path === '/routers')
 const isRoutersSectionActive = computed(() => route.path === '/routers' || route.path.startsWith('/routers/'))
+const isSystemSectionActive = computed(() => route.path === '/system' || route.path.startsWith('/system/'))
 
 watch(
   () => route.path,
   (p) => {
     if (p.startsWith('/routers/')) {
       routersExpanded.value = true
+    }
+    if (p === '/system' || p.startsWith('/system/')) {
+      systemExpanded.value = true
     }
   },
   { immediate: true }
@@ -174,10 +194,37 @@ function handleLogout() {
         </router-link>
 
         <div class="nav-section-label">Administration</div>
-        <router-link to="/system" class="nav-item">
-          <Settings :size="16" />
-          <span>System &amp; Logs</span>
-        </router-link>
+        <div class="nav-parent-wrap">
+          <div
+            class="nav-parent-row"
+            :class="{
+              'parent-has-active': isSystemSectionActive,
+            }"
+          >
+            <router-link to="/system/settings" class="nav-parent-link" @click="systemExpanded = true">
+              <Settings :size="16" />
+              <span>System &amp; Logs</span>
+            </router-link>
+            <button
+              type="button"
+              class="nav-chevron-btn"
+              :title="systemExpanded ? 'Collapse system menu' : 'Expand system menu'"
+              @click.stop="systemExpanded = !systemExpanded"
+            >
+              <ChevronDown
+                :size="15"
+                :style="{ transform: systemExpanded ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 0.18s ease' }"
+              />
+            </button>
+          </div>
+
+          <div v-show="systemExpanded" class="nav-children">
+            <router-link v-for="sub in systemSubItems" :key="sub.to" :to="sub.to" class="nav-subitem">
+              <component :is="sub.icon" :size="14" />
+              <span>{{ sub.label }}</span>
+            </router-link>
+          </div>
+        </div>
       </nav>
 
       <div class="sidebar-meta">
