@@ -43,47 +43,54 @@ async function handleSignIn() {
     <div class="login-topbar">
       <ThemeSwitcher />
     </div>
-    <div class="card login-card">
-      <div class="login-header">
-        <div class="brand-logo" style="width: 42px; height: 42px; font-size: 18px">IPP</div>
-        <div>
-          <h1 style="margin: 0; font-size: 20px">IRR PrefixPilot</h1>
-          <p style="margin: 2px 0 0; color: var(--text-muted); font-size: 12.5px">
-            BGP Peer &amp; Prefix-List Automation Platform
-          </p>
-        </div>
-      </div>
 
-      <form @submit.prevent="handleSignIn" style="display: flex; flex-direction: column; gap: 14px; margin-top: 20px">
-        <div class="form-field">
-          <label>Username</label>
-          <input v-model="username" class="input" type="text" autocomplete="username" required />
+    <div class="login-center">
+      <div class="card login-card">
+        <div class="login-header">
+          <div class="brand-logo" style="width: 44px; height: 44px; font-size: 16px; border-radius: 11px">IPP</div>
+          <div>
+            <h1 style="margin: 0; font-size: 20px; letter-spacing: -0.02em">IRR PrefixPilot</h1>
+            <p style="margin: 3px 0 0; color: var(--text-muted); font-size: 12.5px">
+              BGP Peer &amp; Prefix-List Automation Platform
+            </p>
+          </div>
         </div>
-        <div class="form-field">
-          <label>Password</label>
-          <input
-            v-model="password"
-            class="input"
-            type="password"
-            placeholder="Enter password"
-            autocomplete="current-password"
-            required
-          />
-        </div>
-        <div v-if="errorMsg" class="badge badge-danger" style="padding: 8px 12px; border-radius: 7px">
-          {{ errorMsg }}
-        </div>
-        <button class="btn btn-primary" type="submit" :disabled="loading" style="padding: 10px; margin-top: 4px">
-          <Lock :size="15" />
-          <span>{{ loading ? 'Signing in...' : 'Sign In' }}</span>
-        </button>
-      </form>
 
-      <div class="login-hint">
-        <ShieldCheck :size="14" />
-        <span>Pure IRR (`bgpq4`) · Multi-Router LSYS/VR · Zero-Impact Junos NETCONF</span>
+        <form @submit.prevent="handleSignIn" class="login-form">
+          <div class="form-field">
+            <label><span>Username <span class="req">*</span></span></label>
+            <input v-model="username" class="input" type="text" autocomplete="username" required />
+          </div>
+          <div class="form-field">
+            <label><span>Password <span class="req">*</span></span></label>
+            <input
+              v-model="password"
+              class="input"
+              type="password"
+              placeholder="Enter operator password"
+              autocomplete="current-password"
+              required
+            />
+          </div>
+          <div v-if="errorMsg" class="badge badge-danger" style="padding: 8px 12px; border-radius: 8px">
+            {{ errorMsg }}
+          </div>
+          <button class="btn btn-primary" type="submit" :disabled="loading" style="min-height: 40px; margin-top: 4px">
+            <Lock :size="15" />
+            <span>{{ loading ? 'Signing in...' : 'Sign In to Console' }}</span>
+          </button>
+        </form>
+
+        <div class="login-hint">
+          <ShieldCheck :size="15" style="flex-shrink: 0; color: var(--accent)" />
+          <span>Pure IRR (`bgpq4`) &middot; Multi-Router LSYS/VR &middot; Zero-Impact Junos NETCONF</span>
+        </div>
       </div>
     </div>
+
+    <footer class="login-footer">
+      Copyright &copy; 2026 Alan &lt;<a href="mailto:alan.xiao@cionsiu.com">alan.xiao@cionsiu.com</a>&gt;. All rights reserved.
+    </footer>
   </div>
 </template>
 
@@ -92,33 +99,59 @@ async function handleSignIn() {
   min-height: 100vh;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
+  justify-content: space-between;
+  padding: 20px 24px;
+  background: radial-gradient(circle at 50% 0%, var(--accent-soft), transparent 55%);
 }
 .login-topbar {
-  position: fixed;
-  top: 18px;
-  right: 24px;
+  display: flex;
+  justify-content: flex-end;
+}
+.login-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  padding: 24px 0;
 }
 .login-card {
   width: 100%;
-  max-width: 420px;
-  padding: 28px;
+  max-width: 430px;
+  padding: 30px;
+  box-shadow: var(--shadow-md);
 }
 .login-header {
   display: flex;
   align-items: center;
   gap: 14px;
 }
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  margin-top: 22px;
+}
 .login-hint {
-  margin-top: 20px;
-  padding-top: 14px;
+  margin-top: 22px;
+  padding-top: 15px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 12px;
   color: var(--text-muted);
+}
+.login-footer {
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 6px 0;
+}
+.login-footer a {
+  color: var(--text-secondary);
+  text-decoration: none;
+}
+.login-footer a:hover {
+  color: var(--accent);
 }
 </style>

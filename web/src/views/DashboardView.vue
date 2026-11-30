@@ -65,12 +65,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div style="display: flex; flex-direction: column; gap: 20px">
-    <div style="display: flex; align-items: center; justify-content: space-between">
+  <div class="page-stack">
+    <div class="page-header">
       <div>
-        <h2 style="margin: 0; font-size: 20px">Global Operations Overview</h2>
-        <p style="margin: 4px 0 0; color: var(--text-muted); font-size: 13px">
-          Real-time synchronization posture across Juniper MX border routers, customer IRR AS-SETs, and BGP peers
+        <h2 class="page-title">Global Operations Overview</h2>
+        <p class="page-subtitle">
+          Real-time synchronization posture across Juniper Junos border routers, customer IRR <code>AS-SET</code> snapshots, and BGP peer templates
         </p>
       </div>
       <button class="btn btn-sm" :disabled="loading" @click="loadDashboard">
@@ -80,23 +80,23 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="data" class="grid-metrics">
-      <div class="card">
+      <div class="card" style="cursor: pointer" @click="router.push('/routers')">
         <div class="metric-title">Border Routers Online</div>
         <div class="metric-value">{{ data.routers_online }} / {{ data.routers_total }}</div>
-        <div class="metric-sub">NETCONF Port 830 Reachability</div>
+        <div class="metric-sub">NETCONF Port 830 Reachability &rarr;</div>
       </div>
 
-      <div class="card">
+      <div class="card" style="cursor: pointer" @click="router.push('/customers')">
         <div class="metric-title">Downstream Customers</div>
         <div class="metric-value">{{ data.customers_total }}</div>
-        <div class="metric-sub">Managed ASN / AS-SET Entities</div>
+        <div class="metric-sub">Managed ASN Entities &rarr;</div>
       </div>
 
-      <div class="card">
-        <div class="metric-title">Total BGP Peers</div>
+      <div class="card" style="cursor: pointer" @click="router.push('/peers')">
+        <div class="metric-title">BGP Peer Templates</div>
         <div class="metric-value">{{ data.peers_total }}</div>
         <div class="metric-sub">
-          {{ data.peers_in_sync }} in-sync · {{ data.peers_drifted }} drifted · {{ data.peers_error }} errors
+          {{ data.peers_in_sync }} in-sync &middot; {{ data.peers_drifted }} drifted &middot; {{ data.peers_error }} errors
         </div>
       </div>
 
@@ -114,7 +114,7 @@ onBeforeUnmount(() => {
         <div class="metric-value" :style="{ color: data.pending_tasks_count > 0 ? 'var(--warning)' : undefined }">
           {{ data.pending_tasks_count }}
         </div>
-        <div class="metric-sub">Click to review in Monaco Diff Console →</div>
+        <div class="metric-sub">Review in Monaco Diff Console &rarr;</div>
       </div>
 
       <div class="card">
@@ -136,52 +136,56 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px">
-        <h3 style="margin: 0; font-size: 15px">Recent Synchronization &amp; Approval Activity</h3>
-        <span style="font-size: 12px; color: var(--text-muted)">Latest 20 execution records</span>
+      <div class="card-header-bar">
+        <div class="card-title-block">
+          <strong>Recent Synchronization &amp; Approval Activity</strong>
+          <p>Latest 20 automated or operator-approved prefix-list tasks</p>
+        </div>
       </div>
 
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>ID</th>
-            <th>Customer</th>
-            <th>Target Router</th>
-            <th>Scope (LSYS)</th>
-            <th>Prefix-List</th>
-            <th>Delta</th>
-            <th>Mode</th>
-            <th>Status</th>
-            <th>Commit Time</th>
-            <th>Updated At</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="!data?.recent_tasks?.length">
-            <td colspan="10" style="text-align: center; color: var(--text-muted); padding: 28px">
-              No synchronization tasks recorded yet. Add Routers, Customers, and Peers to begin.
-            </td>
-          </tr>
-          <tr v-for="t in data?.recent_tasks || []" :key="t.id">
-            <td class="mono">#{{ t.id }}</td>
-            <td><strong>{{ t.customer_code || `Cust #${t.customer_id}` }}</strong></td>
-            <td class="mono">{{ t.router_name || `Router #${t.router_id}` }}</td>
-            <td class="mono">{{ t.logical_system || 'Global' }}</td>
-            <td class="mono">{{ t.prefix_list_name }}</td>
-            <td class="mono">
-              <span style="color: var(--success)">+{{ t.added_count }}</span> /
-              <span style="color: var(--danger)">-{{ t.removed_count }}</span>
-            </td>
-            <td><span class="badge badge-neutral">{{ t.sync_mode }}</span></td>
-            <td><span class="badge" :class="statusBadge(t.status)">{{ t.status }}</span></td>
-            <td class="mono">{{ t.commit_duration_ms ? `${t.commit_duration_ms} ms` : '-' }}</td>
-            <td style="font-size: 12px; color: var(--text-muted)">
-              <Clock :size="12" style="vertical-align: -2px; margin-right: 4px" />
-              {{ formatTime(t.updated_at) }}
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Customer</th>
+              <th>Target Router</th>
+              <th>Scope (LSYS)</th>
+              <th>Prefix-List</th>
+              <th>Delta</th>
+              <th>Mode</th>
+              <th>Status</th>
+              <th>Commit Time</th>
+              <th>Updated At</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!data?.recent_tasks?.length">
+              <td colspan="10" class="empty-cell">
+                No synchronization tasks recorded yet. Register Border Routers, Customers, and BGP Peer Templates to begin.
+              </td>
+            </tr>
+            <tr v-for="t in data?.recent_tasks || []" :key="t.id">
+              <td class="mono">#{{ t.id }}</td>
+              <td><strong>{{ t.customer_code || `Cust #${t.customer_id}` }}</strong></td>
+              <td class="mono">{{ t.router_name || `Router #${t.router_id}` }}</td>
+              <td class="mono">{{ t.logical_system || 'Global' }}</td>
+              <td class="mono">{{ t.prefix_list_name }}</td>
+              <td class="mono">
+                <span style="color: var(--success)">+{{ t.added_count }}</span> /
+                <span style="color: var(--danger)">-{{ t.removed_count }}</span>
+              </td>
+              <td><span class="badge badge-neutral">{{ t.sync_mode }}</span></td>
+              <td><span class="badge" :class="statusBadge(t.status)">{{ t.status }}</span></td>
+              <td class="mono">{{ t.commit_duration_ms ? `${t.commit_duration_ms} ms` : '-' }}</td>
+              <td style="font-size: 12px; color: var(--text-muted); white-space: nowrap">
+                <Clock :size="12" style="vertical-align: -2px; margin-right: 4px" />
+                {{ formatTime(t.updated_at) }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 </template>

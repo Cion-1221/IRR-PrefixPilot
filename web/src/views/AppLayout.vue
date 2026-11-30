@@ -2,14 +2,16 @@
 <script setup lang="ts">
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
-import { ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   Activity,
+  ChevronDown,
   Database,
   FileCode2,
   GitBranch,
   GitCompare,
+  Globe,
   History,
   KeyRound,
   Layers,
@@ -20,12 +22,14 @@ import {
   Sliders,
   Tags,
   Users,
+  X,
 } from 'lucide-vue-next'
 import ThemeSwitcher from '../components/ThemeSwitcher.vue'
 import { useAuth } from '../composables/useAuth'
 import { apiRequest } from '../api/client'
 import { useToast } from '../composables/useToast'
 
+const route = useRoute()
 const router = useRouter()
 const { currentUser, canWrite, clearSession } = useAuth()
 const { notify } = useToast()
@@ -34,35 +38,37 @@ const triggeringSync = ref(false)
 const showPwdModal = ref(false)
 const curPassword = ref('')
 const newPassword = ref('')
+const routersExpanded = ref(true)
 
-const navSections = [
-  {
-    title: 'Overview',
-    items: [{ to: '/dashboard', label: 'Dashboard', icon: Activity }],
+const routerSubItems = [
+  { to: '/routers/logical-systems', label: 'Logical-Systems', icon: Layers },
+  { to: '/routers/routing-instances', label: 'Routing-Instances', icon: GitBranch },
+  { to: '/routers/communities', label: 'BGP Communities', icon: Tags },
+  { to: '/routers/product-profiles', label: 'Product Profiles', icon: Sliders },
+]
+
+const isRoutersRootActive = computed(() => route.path === '/routers')
+const isRoutersSectionActive = computed(() => route.path === '/routers' || route.path.startsWith('/routers/'))
+
+watch(
+  () => route.path,
+  (p) => {
+    if (p.startsWith('/routers/')) {
+      routersExpanded.value = true
+    }
   },
-  {
-    title: 'Infrastructure & Dictionaries',
-    items: [
-      { to: '/routers', label: 'Border Routers', icon: Server },
-      { to: '/logical-systems', label: 'Logical-Systems', icon: Layers },
-      { to: '/routing-instances', label: 'Routing-Instances', icon: GitBranch },
-      { to: '/communities', label: 'BGP Communities', icon: Tags },
-      { to: '/product-profiles', label: 'Product Profiles', icon: Sliders },
-    ],
-  },
-  {
-    title: 'IRR & BGP Templates',
-    items: [
-      { to: '/customers', label: 'Customers & IRR', icon: Users },
-      { to: '/peers', label: 'BGP Peer Templates', icon: FileCode2 },
-      { to: '/diff-console', label: 'Diff & Approvals', icon: GitCompare },
-      { to: '/router-history', label: 'Router History', icon: History },
-    ],
-  },
-  {
-    title: 'Administration',
-    items: [{ to: '/system', label: 'System & Logs', icon: Settings }],
-  },
+  { immediate: true }
+)
+
+const customerRoutingItems = [
+  { to: '/customers', label: 'Customers', icon: Users },
+  { to: '/irr', label: 'IRR Policies & Prefix Lists', icon: Globe },
+  { to: '/peers', label: 'BGP Peer Templates', icon: FileCode2 },
+]
+
+const changeControlItems = [
+  { to: '/diff-console', label: 'Diff & Approvals', icon: GitCompare },
+  { to: '/router-history', label: 'Router History', icon: History },
 ]
 
 async function triggerFullSync() {
@@ -106,27 +112,77 @@ function handleLogout() {
     <aside class="sidebar">
       <div class="sidebar-brand">
         <div class="brand-logo">IPP</div>
-        <div>
-          <div style="font-weight: 700; color: #fff; font-size: 15px">IRR PrefixPilot</div>
-          <div style="font-size: 11.5px; color: #94a3b8">BGP Prefix Automation</div>
+        <div style="min-width: 0">
+          <div style="font-weight: 700; color: #ffffff; font-size: 14.5px; letter-spacing: -0.01em">
+            IRR PrefixPilot
+          </div>
+          <div style="font-size: 11.5px; color: #94a3b8">BGP &amp; IRR Automation</div>
         </div>
       </div>
 
-      <nav class="sidebar-nav">
-        <template v-for="sec in navSections" :key="sec.title">
-          <div class="nav-section-label">{{ sec.title }}</div>
-          <router-link v-for="item in sec.items" :key="item.to" :to="item.to" class="nav-item">
-            <component :is="item.icon" :size="16" />
-            <span>{{ item.label }}</span>
-          </router-link>
-        </template>
+      <nav class="sidebar-nav" aria-label="Primary Navigation">
+        <div class="nav-section-label">Overview</div>
+        <router-link to="/dashboard" class="nav-item">
+          <Activity :size="16" />
+          <span>Dashboard</span>
+        </router-link>
+
+        <div class="nav-section-label">Infrastructure</div>
+        <div class="nav-parent-wrap">
+          <div
+            class="nav-parent-row"
+            :class="{
+              'parent-exact-active': isRoutersRootActive,
+              'parent-has-active': isRoutersSectionActive,
+            }"
+          >
+            <router-link to="/routers" class="nav-parent-link" @click="routersExpanded = true">
+              <Server :size="16" />
+              <span>Border Routers</span>
+            </router-link>
+            <button
+              type="button"
+              class="nav-chevron-btn"
+              :title="routersExpanded ? 'Collapse router dictionaries' : 'Expand router dictionaries'"
+              @click.stop="routersExpanded = !routersExpanded"
+            >
+              <ChevronDown
+                :size="15"
+                :style="{ transform: routersExpanded ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 0.18s ease' }"
+              />
+            </button>
+          </div>
+
+          <div v-show="routersExpanded" class="nav-children">
+            <router-link v-for="sub in routerSubItems" :key="sub.to" :to="sub.to" class="nav-subitem">
+              <component :is="sub.icon" :size="14" />
+              <span>{{ sub.label }}</span>
+            </router-link>
+          </div>
+        </div>
+
+        <div class="nav-section-label">Customer &amp; Routing</div>
+        <router-link v-for="item in customerRoutingItems" :key="item.to" :to="item.to" class="nav-item">
+          <component :is="item.icon" :size="16" />
+          <span>{{ item.label }}</span>
+        </router-link>
+
+        <div class="nav-section-label">Change Control</div>
+        <router-link v-for="item in changeControlItems" :key="item.to" :to="item.to" class="nav-item">
+          <component :is="item.icon" :size="16" />
+          <span>{{ item.label }}</span>
+        </router-link>
+
+        <div class="nav-section-label">Administration</div>
+        <router-link to="/system" class="nav-item">
+          <Settings :size="16" />
+          <span>System &amp; Logs</span>
+        </router-link>
       </nav>
 
-      <div style="padding: 14px 16px; border-top: 1px solid rgba(255, 255, 255, 0.08); font-size: 12px; color: #64748b">
-        <div style="display: flex; align-items: center; gap: 6px">
-          <Database :size="13" />
-          <span>Junos LSYS / VR · bgpq4</span>
-        </div>
+      <div class="sidebar-meta">
+        <Database :size="13" />
+        <span>Junos LSYS / VR · bgpq4 Engine</span>
       </div>
     </aside>
 
@@ -145,15 +201,15 @@ function handleLogout() {
           </button>
         </div>
 
-        <div style="display: flex; align-items: center; gap: 12px">
+        <div style="display: flex; align-items: center; gap: 10px">
           <ThemeSwitcher />
           <span class="badge badge-neutral">
-            {{ currentUser?.username }} ({{ currentUser?.role }})
+            {{ currentUser?.username }} · {{ currentUser?.role }}
           </span>
-          <button type="button" class="btn btn-sm" title="Change Password" @click="showPwdModal = true">
+          <button type="button" class="btn btn-icon" title="Change Password" @click="showPwdModal = true">
             <KeyRound :size="14" />
           </button>
-          <button type="button" class="btn btn-sm" title="Sign Out" @click="handleLogout">
+          <button type="button" class="btn btn-icon" title="Sign Out" @click="handleLogout">
             <LogOut :size="14" />
           </button>
         </div>
@@ -162,23 +218,50 @@ function handleLogout() {
       <main class="page-content">
         <router-view />
       </main>
+
+      <footer class="app-footer">
+        <span>
+          Copyright &copy; 2026 Alan &lt;<a href="mailto:alan.xiao@cionsiu.com">alan.xiao@cionsiu.com</a>&gt;. All rights reserved.
+        </span>
+        <span>IRR PrefixPilot &middot; BGP Prefix &amp; Routing Policy Automation</span>
+      </footer>
     </div>
 
     <div v-if="showPwdModal" class="modal-backdrop" @click.self="showPwdModal = false">
-      <div class="modal-panel" style="max-width: 420px">
+      <div class="modal-panel modal-sm">
         <div class="modal-header">
-          <strong>Change Account Password</strong>
-          <button class="btn btn-sm" @click="showPwdModal = false">Close</button>
+          <div class="modal-title-group">
+            <div class="modal-icon">
+              <KeyRound :size="18" />
+            </div>
+            <div>
+              <h3 class="modal-title">Change Account Password</h3>
+              <p class="modal-subtitle">Update credentials for your current operator session</p>
+            </div>
+          </div>
+          <button type="button" class="btn btn-icon" title="Close" @click="showPwdModal = false">
+            <X :size="15" />
+          </button>
         </div>
         <form @submit.prevent="submitPasswordChange">
-          <div class="modal-body" style="display: flex; flex-direction: column; gap: 12px">
-            <div class="form-field">
-              <label>Current Password</label>
-              <input v-model="curPassword" type="password" class="input" required />
-            </div>
-            <div class="form-field">
-              <label>New Password (min 8 chars)</label>
-              <input v-model="newPassword" type="password" class="input" minlength="8" required />
+          <div class="modal-body">
+            <div class="form-section">
+              <div class="form-field">
+                <label><span>Current Password <span class="req">*</span></span></label>
+                <input v-model="curPassword" type="password" class="input" autocomplete="current-password" required />
+              </div>
+              <div class="form-field">
+                <label><span>New Password <span class="req">*</span></span></label>
+                <input
+                  v-model="newPassword"
+                  type="password"
+                  class="input"
+                  minlength="8"
+                  autocomplete="new-password"
+                  required
+                />
+                <span class="field-hint">Minimum 8 characters required.</span>
+              </div>
             </div>
           </div>
           <div class="modal-footer">

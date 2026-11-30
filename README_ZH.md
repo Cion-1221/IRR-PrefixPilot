@@ -381,14 +381,15 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
      - **初始密码**：`Admin@2026`
    - 登录后**立即点击右上角钥匙图标修改管理员密码**；如需分配团队账号，可在 **System & Logs → RBAC Users** 中创建 `operator`（日常开局与审批）或 `viewer`（只读查看）账号。
 
-2. **配置字典库与边界路由器（左侧导航栏：`Infrastructure & Dictionaries`）**
-   - 左侧导航栏直接提供 **Border Routers**、**Logical-Systems**、**Routing-Instances**、**BGP Communities** 与 **Product Profiles** 五个独立入口，点击对应菜单即可直接新增/管理自定义 `logical-systems`、`routing-instances`、BGP Community 及产品线预设模板。
-   - 若边界路由器 `lo0` 防火墙限制必须由服务器的特定 IP（如 Loopback IP）发起连接，可在 **Border Routers** 页面右上角填写保存全局 **Default Source / Loopback IP**（或在单台 Router 中单独填写 **Outbound Source / Loopback IP** 覆盖）。
-   - 进入 **Border Routers → Add Border Router**，填写管理 IP、端口 `830`、账号及密码或 SSH 私钥；点击 **Test** 验证连通性，点击 **Scan Dict** 亦可从现网路由器一键扫描导入存量实例与 Community，点击 **Collect** 采集现网基准 `prefix-list`。
+2. **配置边界路由器与下属子字典（左侧导航栏：`Border Routers` 层级树）**
+   - 左侧导航栏将 **Logical-Systems**、**Routing-Instances**、**BGP Communities** 与 **Product Profiles** 作为子菜单收纳于 **Border Routers** 之下，展开即可直接新增/管理自定义 `logical-systems`、`routing-instances`、BGP Community 及产品线预设模板。
+   - 若边界路由器 `lo0` 防火墙限制必须由服务器的特定 IP（如 Loopback IP）发起连接，可在 **Border Routers** 工具栏填写保存全局 **Default Source IP**（或在单台 Router 中单独填写 **Outbound Source / Loopback IP** 覆盖）。
+   - 进入 **Border Routers → New Border Router**，填写管理 IP、端口 `830`、账号及密码或 SSH 私钥；点击 **Test** 验证连通性，点击 **Scan Dict** 亦可从现网路由器一键扫描导入存量实例与 Community，点击 **Collect** 采集现网基准 `prefix-list`。
 
-3. **配置自建 IRRd 地址（可选）并录入下游客户（`Customers & IRR`）**
-   - 若使用内网自建 IRRd（或特定 IRRd 服务器），可在 **System & Logs → Hot Settings & Cron** 中填写 **IRRd Server Address (`bgpq4 -h`)**（如 `10.20.1.50:43`），点击 **Test IRRd** 一键验证连通与版本返回后保存（留空则默认查 `rr.ntt.net:43`）。
-   - 点击 **Add Customer** 录入客户简称、**IPv4 / 主 ASN**（若客户 IPv6 使用独立 ASN 则填在 **IPv6 ASN**；留空代表单 ASN 包含 `v4+v6`）、**IPv4 AS-SET** 与 **IPv6 AS-SET** 及最大前缀条数上限，点击 **Query v4+v6** 立即并发拉取生成 IPv4 与 IPv6 快照版本。
+3. **独立建档下游客户（`Customers`）与下拉配置 IRR 策略（`IRR Policies & Prefix Lists`）**
+   - 进入独立的 **Customers** 模块，点击 **New Customer** 录入客户基础档案（客户简称、客户全称、**主 / IPv4 ASN** 及可选的独立 **IPv6 ASN**）。后续所有涉及客户的模块均通过下拉菜单直接选择该客户。
+   - 若使用内网自建 IRRd（或特定 IRRd 服务器），可在 **System & Logs → Hot Settings & Cron** 中填写 **IRRd Server (`bgpq4 -h`)**（如 `10.20.1.50:43`），点击 **Test IRRd** 一键验证连通与版本返回后保存（留空则默认查 `rr.ntt.net:43`）。
+   - 进入 **IRR Policies & Prefix Lists**，点击 **Configure Customer IRR Policy**，通过下拉菜单选择目标客户，配置 **IPv4 / IPv6 AS-SET**、掩码长度 `-m` 与最大前缀上限后保存，点击 **Query v4+v6** 立即并发拉取生成 IPv4 与 IPv6 快照版本。
 
 4. **生成展示 BGP Peer 模板与三阶段前缀表同步（`BGP Peer Templates`）**
    - 点击 **New BGP Peer Template**：选择客户（目标 Router 为可选项，未绑定路由器也可纯在网页端渲染生成模板） $\rightarrow$ 选择单栈或 **Dual-Stack（IPv4 + IPv6）** 及 `Logical-System` / `Routing-Instance` $\rightarrow$ 勾选 BGP Communities $\rightarrow$ 在第四步直接预览、一键复制或下载标准 Junos `set` 配置模板并归档（**创建与保存 BGP Peer 仅在网页端生成和归档配置模板，绝不会向路由器直接下发接口、策略或 BGP 会话配置**）。

@@ -4,7 +4,23 @@
 
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Plus, RefreshCw, Save, ScanSearch, Shield, Trash2, Wifi } from 'lucide-vue-next'
+import {
+  ChevronRight,
+  GitBranch,
+  Layers,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Save,
+  ScanSearch,
+  Server,
+  Shield,
+  Sliders,
+  Tags,
+  Trash2,
+  Wifi,
+  X,
+} from 'lucide-vue-next'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
@@ -17,10 +33,10 @@ const { notify } = useToast()
 type InfraTab = 'routers' | 'lsys' | 'vrs' | 'communities' | 'profiles'
 const tabRouteMap: Record<InfraTab, string> = {
   routers: '/routers',
-  lsys: '/logical-systems',
-  vrs: '/routing-instances',
-  communities: '/communities',
-  profiles: '/product-profiles',
+  lsys: '/routers/logical-systems',
+  vrs: '/routers/routing-instances',
+  communities: '/routers/communities',
+  profiles: '/routers/product-profiles',
 }
 
 const activeTab = ref<InfraTab>((route.meta.tab as InfraTab) || 'routers')
@@ -47,6 +63,10 @@ const busyRouterId = ref<number | null>(null)
 const globalDefaultSourceIP = ref('')
 const savingGlobalSourceIP = ref(false)
 
+// Sub-table filters
+const filterRouterScopeId = ref<number>(0)
+const filterCommCategory = ref<string>('')
+
 function parseJSONArray(raw: string): any[] {
   try {
     const parsed = JSON.parse(raw || '[]')
@@ -55,6 +75,67 @@ function parseJSONArray(raw: string): any[] {
     return []
   }
 }
+
+const pageMeta = computed(() => {
+  switch (activeTab.value) {
+    case 'lsys':
+      return {
+        crumb: 'Logical-Systems',
+        title: 'Logical-Systems Dictionary',
+        subtitle:
+          'Define custom Junos logical-systems under Border Routers for dropdown selection across Product Profiles and BGP Peer Templates',
+      }
+    case 'vrs':
+      return {
+        crumb: 'Routing-Instances',
+        title: 'Routing-Instances Dictionary',
+        subtitle:
+          'Define custom Junos virtual-router / VRF instances scoped to Global or parent Logical-Systems across Border Routers',
+      }
+    case 'communities':
+      return {
+        crumb: 'BGP Communities',
+        title: 'BGP Communities Dictionary',
+        subtitle:
+          'Manage ordered Junos policy community definitions (upstream transit advertise, customer tags, and RTBH blackhole)',
+      }
+    case 'profiles':
+      return {
+        crumb: 'Product Profiles',
+        title: 'IPT Product Profiles',
+        subtitle:
+          'Create reusable presets combining Logical-System, Routing-Instance, Local-Preference, mask bounds, and default BGP Communities',
+      }
+    default:
+      return {
+        crumb: '',
+        title: 'Border Routers',
+        subtitle:
+          'Register Juniper Junos border routers, configure SSH NETCONF credentials & Loopback Source IP bindings, or scan live router dictionaries',
+      }
+  }
+})
+
+const filteredLogicalSystems = computed(() => {
+  if (!filterRouterScopeId.value) return logicalSystems.value
+  return logicalSystems.value.filter((ls) => {
+    const ids: number[] = parseJSONArray(ls.router_ids_json)
+    return ids.length === 0 || ids.includes(filterRouterScopeId.value)
+  })
+})
+
+const filteredRoutingInstances = computed(() => {
+  if (!filterRouterScopeId.value) return routingInstances.value
+  return routingInstances.value.filter((vr) => {
+    const ids: number[] = parseJSONArray(vr.router_ids_json)
+    return ids.length === 0 || ids.includes(filterRouterScopeId.value)
+  })
+})
+
+const filteredCommunities = computed(() => {
+  if (!filterCommCategory.value) return communities.value
+  return communities.value.filter((c) => c.category === filterCommCategory.value)
+})
 
 // Router modal state
 const showRouterModal = ref(false)
@@ -244,14 +325,14 @@ function openEditRouter(r: any) {
 
 async function saveRouter() {
   const payload = {
-    name: routerForm.value.name,
-    site_code: routerForm.value.site_code,
-    ipt_summary: routerForm.value.ipt_summary,
+    name: routerForm.value.name.trim(),
+    site_code: routerForm.value.site_code.trim(),
+    ipt_summary: routerForm.value.ipt_summary.trim(),
     vendor: routerForm.value.vendor,
-    host: routerForm.value.host,
+    host: routerForm.value.host.trim(),
     netconf_port: Number(routerForm.value.netconf_port),
     source_ip: routerForm.value.source_ip.trim(),
-    username: routerForm.value.username,
+    username: routerForm.value.username.trim(),
     auth_type: routerForm.value.auth_type,
     credential: routerForm.value.credential,
     available_lsys: routerForm.value.selected_lsys,
@@ -264,10 +345,10 @@ async function saveRouter() {
   try {
     if (editingRouterId.value) {
       await apiRequest(`/routers/${editingRouterId.value}`, { method: 'PUT', body: JSON.stringify(payload) })
-      notify('Router updated.', 'success')
+      notify('Border router updated.', 'success')
     } else {
       await apiRequest('/routers', { method: 'POST', body: JSON.stringify(payload) })
-      notify('Router created.', 'success')
+      notify('Border router created.', 'success')
     }
     showRouterModal.value = false
     await loadAll()
@@ -333,7 +414,13 @@ async function collectRouterNow(id: number) {
 // --- Logical Systems CRUD ---
 function openNewLS() {
   editingLSId.value = null
-  lsForm.value = { name: '', router_ids: [], description: '', sort_order: 100, enabled: true }
+  lsForm.value = {
+    name: '',
+    router_ids: filterRouterScopeId.value ? [filterRouterScopeId.value] : [],
+    description: '',
+    sort_order: 100,
+    enabled: true,
+  }
   showLSModal.value = true
 }
 
@@ -382,7 +469,7 @@ function openNewVR() {
     name: '',
     parent_logical_system: '',
     instance_type: 'virtual-router',
-    router_ids: [],
+    router_ids: filterRouterScopeId.value ? [filterRouterScopeId.value] : [],
     description: '',
     sort_order: 100,
     enabled: true,
@@ -554,559 +641,714 @@ onMounted(loadAll)
 </script>
 
 <template>
-  <div style="display: flex; flex-direction: column; gap: 18px">
-    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px">
+  <div class="page-stack">
+    <div class="page-header">
       <div>
-        <h2 style="margin: 0; font-size: 20px">Infrastructure &amp; Policy Dictionaries</h2>
-        <p style="margin: 4px 0 0; color: var(--text-muted); font-size: 13px">
-          Define Routers, custom <code>logical-systems</code>, custom <code>routing-instances</code>, BGP Communities, and IPT Product Profiles
-        </p>
+        <div v-if="pageMeta.crumb" class="breadcrumb">
+          <router-link to="/routers">Border Routers</router-link>
+          <ChevronRight :size="13" />
+          <span>{{ pageMeta.crumb }}</span>
+        </div>
+        <h2 class="page-title">{{ pageMeta.title }}</h2>
+        <p class="page-subtitle">{{ pageMeta.subtitle }}</p>
       </div>
 
-      <div class="tabs" style="flex-wrap: wrap">
-        <button class="tab-btn" :class="{ active: activeTab === 'routers' }" @click="switchTab('routers')">
-          Routers ({{ routers.length }})
+      <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+        <button v-if="activeTab === 'routers' && isAdmin" class="btn btn-primary" @click="openNewRouter">
+          <Plus :size="15" />
+          <span>New Border Router</span>
         </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'lsys' }" @click="switchTab('lsys')">
-          Logical-Systems ({{ logicalSystems.length }})
+        <button v-else-if="activeTab === 'lsys' && canWrite" class="btn btn-primary" @click="openNewLS">
+          <Plus :size="15" />
+          <span>New Logical-System</span>
         </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'vrs' }" @click="switchTab('vrs')">
-          Routing-Instances ({{ routingInstances.length }})
+        <button v-else-if="activeTab === 'vrs' && canWrite" class="btn btn-primary" @click="openNewVR">
+          <Plus :size="15" />
+          <span>New Routing-Instance</span>
         </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'communities' }" @click="switchTab('communities')">
-          BGP Communities ({{ communities.length }})
+        <button v-else-if="activeTab === 'communities' && canWrite" class="btn btn-primary" @click="openNewComm">
+          <Plus :size="15" />
+          <span>New BGP Community</span>
         </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'profiles' }" @click="switchTab('profiles')">
-          Product Profiles ({{ profiles.length }})
+        <button v-else-if="activeTab === 'profiles' && canWrite" class="btn btn-primary" @click="openNewProfile">
+          <Plus :size="15" />
+          <span>New Product Profile</span>
         </button>
       </div>
     </div>
 
-    <!-- TAB 1: ROUTERS -->
-    <div v-if="activeTab === 'routers'" class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 12px">
-        <div>
-          <strong>Managed Border Routers</strong>
-          <div style="font-size: 12px; color: var(--text-muted)">
-            Configure target routers and optional server Loopback / Source IP whitelisted by router <code>lo0</code> firewall filters
-          </div>
-        </div>
-        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
-          <template v-if="isAdmin">
-            <span style="font-size: 12px; color: var(--text-muted)">Default Source / Loopback IP:</span>
-            <input
-              v-model="globalDefaultSourceIP"
-              class="input mono"
-              style="width: 210px; padding: 5px 9px; font-size: 12.5px"
-              placeholder="Auto (or e.g. 10.255.255.10)"
-            />
-            <button class="btn btn-sm" :disabled="savingGlobalSourceIP" @click="saveGlobalSourceIP">
-              <Save :size="13" />
-              <span>{{ savingGlobalSourceIP ? 'Saving...' : 'Save Source IP' }}</span>
-            </button>
-          </template>
-          <button v-if="isAdmin" class="btn btn-primary btn-sm" @click="openNewRouter">
-            <Plus :size="14" />
-            <span>Add Border Router</span>
-          </button>
-        </div>
+    <!-- SUB-NAVIGATION & CONTEXT TOOLBAR -->
+    <div class="filter-bar" style="justify-content: space-between">
+      <div class="tabs" style="flex-wrap: wrap">
+        <button class="tab-btn" :class="{ active: activeTab === 'routers' }" @click="switchTab('routers')">
+          <Server :size="14" />
+          <span>Border Routers ({{ routers.length }})</span>
+        </button>
+        <button class="tab-btn" :class="{ active: activeTab === 'lsys' }" @click="switchTab('lsys')">
+          <Layers :size="14" />
+          <span>Logical-Systems ({{ logicalSystems.length }})</span>
+        </button>
+        <button class="tab-btn" :class="{ active: activeTab === 'vrs' }" @click="switchTab('vrs')">
+          <GitBranch :size="14" />
+          <span>Routing-Instances ({{ routingInstances.length }})</span>
+        </button>
+        <button class="tab-btn" :class="{ active: activeTab === 'communities' }" @click="switchTab('communities')">
+          <Tags :size="14" />
+          <span>BGP Communities ({{ communities.length }})</span>
+        </button>
+        <button class="tab-btn" :class="{ active: activeTab === 'profiles' }" @click="switchTab('profiles')">
+          <Sliders :size="14" />
+          <span>Product Profiles ({{ profiles.length }})</span>
+        </button>
       </div>
 
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>Hostname</th>
-            <th>Site</th>
-            <th>IPT Upstream Summary</th>
-            <th>Management Endpoint</th>
-            <th>Bound LSYS / VRs</th>
-            <th>Health</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="!routers.length">
-            <td colspan="7" style="text-align: center; padding: 24px; color: var(--text-muted)">
-              No routers defined yet. Click "Add Border Router" to register your Juniper routers.
-            </td>
-          </tr>
-          <tr v-for="r in routers" :key="r.id">
-            <td>
-              <strong class="mono">{{ r.name }}</strong>
-              <div style="font-size: 11.5px; color: var(--text-muted)">
-                {{ r.vendor.toUpperCase() }} · {{ r.commit_sync ? 'Commit Sync' : 'Single RE' }}
-              </div>
-            </td>
-            <td><span class="badge badge-info">{{ r.site_code || 'GLOBAL' }}</span></td>
-            <td>{{ r.ipt_summary || '-' }}</td>
-            <td class="mono">
-              <div>{{ r.username }}@{{ r.host }}:{{ r.netconf_port }}</div>
-              <div style="font-size: 11.5px; color: var(--text-muted)">
-                <template v-if="r.source_ip">Src IP: {{ r.source_ip }}</template>
-                <template v-else-if="globalDefaultSourceIP">Src IP: {{ globalDefaultSourceIP }} (Global)</template>
-                <template v-else>Src IP: Auto (OS Route)</template>
-              </div>
-            </td>
-            <td style="font-size: 12px">
-              <div><strong>LSYS:</strong> {{ parseJSONArray(r.available_lsys_json).join(', ') || 'Global / Dictionary' }}</div>
-              <div><strong>VR:</strong> {{ parseJSONArray(r.available_vrs_json).join(', ') || 'Main / Dictionary' }}</div>
-            </td>
-            <td>
-              <span v-if="!r.enabled" class="badge badge-neutral">Disabled</span>
-              <span v-else-if="r.last_error" class="badge badge-danger" :title="r.last_error">Error</span>
-              <span v-else-if="r.last_seen_at" class="badge badge-success">Online</span>
-              <span v-else class="badge badge-neutral">Untested</span>
-            </td>
-            <td>
-              <div style="display: flex; gap: 6px; flex-wrap: wrap">
-                <button
-                  v-if="canWrite"
-                  class="btn btn-sm"
-                  :disabled="busyRouterId === r.id"
-                  title="Test SSH NETCONF Connectivity"
-                  @click="testNetconf(r.id)"
-                >
-                  <Wifi :size="13" />
-                  <span>Test</span>
-                </button>
-                <button
-                  v-if="canWrite"
-                  class="btn btn-sm"
-                  :disabled="busyRouterId === r.id"
-                  title="Scan & Auto-Import Logical-Systems, Routing-Instances, and BGP Communities from Router"
-                  @click="syncMetadata(r.id)"
-                >
-                  <ScanSearch :size="13" />
-                  <span>Scan Dict</span>
-                </button>
-                <button
-                  v-if="canWrite"
-                  class="btn btn-sm"
-                  :disabled="busyRouterId === r.id"
-                  title="Collect Live Prefix-Lists Now"
-                  @click="collectRouterNow(r.id)"
-                >
-                  <RefreshCw :size="13" />
-                  <span>Collect</span>
-                </button>
-                <button v-if="isAdmin" class="btn btn-sm" @click="openEditRouter(r)">Edit</button>
-                <button v-if="isAdmin" class="btn btn-danger btn-sm" @click="deleteRouter(r.id)">
-                  <Trash2 :size="13" />
-                </button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+        <template v-if="activeTab === 'routers' && isAdmin">
+          <span class="filter-label">Default Source IP:</span>
+          <input
+            v-model="globalDefaultSourceIP"
+            class="input input-sm mono"
+            style="width: 195px"
+            placeholder="Auto (or e.g. 10.255.255.10)"
+          />
+          <button class="btn btn-sm" :disabled="savingGlobalSourceIP" @click="saveGlobalSourceIP">
+            <Save :size="13" />
+            <span>{{ savingGlobalSourceIP ? 'Saving...' : 'Save' }}</span>
+          </button>
+        </template>
+
+        <template v-if="activeTab === 'lsys' || activeTab === 'vrs'">
+          <span class="filter-label">Router Scope:</span>
+          <select v-model.number="filterRouterScopeId" class="select select-sm" style="width: auto">
+            <option :value="0">All Routers ({{ routers.length }})</option>
+            <option v-for="r in routers" :key="r.id" :value="r.id">
+              {{ r.site_code ? `[${r.site_code}] ` : '' }}{{ r.name }}
+            </option>
+          </select>
+        </template>
+
+        <template v-if="activeTab === 'communities'">
+          <span class="filter-label">Category:</span>
+          <select v-model="filterCommCategory" class="select select-sm" style="width: auto">
+            <option value="">All Categories</option>
+            <option value="ipt_advert">ipt_advert</option>
+            <option value="customer_tag">customer_tag</option>
+            <option value="rtbh">rtbh</option>
+            <option value="other">other</option>
+          </select>
+        </template>
+
+        <button class="btn btn-sm" @click="loadAll">
+          <RefreshCw :size="13" />
+          <span>Refresh</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- TAB 1: BORDER ROUTERS -->
+    <div v-if="activeTab === 'routers'" class="card">
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Hostname</th>
+              <th>Site</th>
+              <th>IPT Upstream Summary</th>
+              <th>Management Endpoint</th>
+              <th>Bound LSYS / VRs</th>
+              <th>Health</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!routers.length">
+              <td colspan="7" class="empty-cell">
+                No border routers registered yet. Click <strong>New Border Router</strong> to add your Juniper Junos routers.
+              </td>
+            </tr>
+            <tr v-for="r in routers" :key="r.id">
+              <td>
+                <strong class="mono">{{ r.name }}</strong>
+                <div style="font-size: 11.5px; color: var(--text-muted)">
+                  {{ r.vendor.toUpperCase() }} &middot; {{ r.commit_sync ? 'Commit Sync' : 'Single RE' }}
+                </div>
+              </td>
+              <td><span class="badge badge-info">{{ r.site_code || 'GLOBAL' }}</span></td>
+              <td>{{ r.ipt_summary || '-' }}</td>
+              <td class="mono">
+                <div>{{ r.username }}@{{ r.host }}:{{ r.netconf_port }}</div>
+                <div style="font-size: 11.5px; color: var(--text-muted)">
+                  <template v-if="r.source_ip">Src IP: {{ r.source_ip }}</template>
+                  <template v-else-if="globalDefaultSourceIP">Src IP: {{ globalDefaultSourceIP }} (Global)</template>
+                  <template v-else>Src IP: Auto (OS Route)</template>
+                </div>
+              </td>
+              <td style="font-size: 12px">
+                <div>
+                  <strong>LSYS:</strong> {{ parseJSONArray(r.available_lsys_json).join(', ') || 'Global / Dictionary' }}
+                </div>
+                <div>
+                  <strong>VR:</strong> {{ parseJSONArray(r.available_vrs_json).join(', ') || 'Main / Dictionary' }}
+                </div>
+              </td>
+              <td>
+                <span v-if="!r.enabled" class="badge badge-neutral">Disabled</span>
+                <span v-else-if="r.last_error" class="badge badge-danger" :title="r.last_error">Error</span>
+                <span v-else-if="r.last_seen_at" class="badge badge-success">Online</span>
+                <span v-else class="badge badge-neutral">Untested</span>
+              </td>
+              <td>
+                <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                  <button
+                    v-if="canWrite"
+                    class="btn btn-sm"
+                    :disabled="busyRouterId === r.id"
+                    title="Test SSH NETCONF Connectivity"
+                    @click="testNetconf(r.id)"
+                  >
+                    <Wifi :size="13" />
+                    <span>Test</span>
+                  </button>
+                  <button
+                    v-if="canWrite"
+                    class="btn btn-sm"
+                    :disabled="busyRouterId === r.id"
+                    title="Scan & Auto-Import Logical-Systems, Routing-Instances, and BGP Communities from Router"
+                    @click="syncMetadata(r.id)"
+                  >
+                    <ScanSearch :size="13" />
+                    <span>Scan Dict</span>
+                  </button>
+                  <button
+                    v-if="canWrite"
+                    class="btn btn-sm"
+                    :disabled="busyRouterId === r.id"
+                    title="Collect Live Prefix-Lists Now"
+                    @click="collectRouterNow(r.id)"
+                  >
+                    <RefreshCw :size="13" />
+                    <span>Collect</span>
+                  </button>
+                  <button v-if="isAdmin" class="btn btn-sm" @click="openEditRouter(r)">
+                    <Pencil :size="13" />
+                    <span>Edit</span>
+                  </button>
+                  <button v-if="isAdmin" class="btn btn-danger btn-sm" @click="deleteRouter(r.id)">
+                    <Trash2 :size="13" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- TAB 2: LOGICAL SYSTEMS -->
     <div v-if="activeTab === 'lsys'" class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px">
-        <div>
-          <strong>Logical-Systems Dictionary (`set logical-systems &lt;NAME&gt;`)</strong>
-          <div style="font-size: 12px; color: var(--text-muted)">
-            Define your custom Junos <code>logical-systems</code> names here for dropdown selection across Routers, Profiles, and Peer Wizards
-          </div>
-        </div>
-        <button v-if="canWrite" class="btn btn-primary btn-sm" @click="openNewLS">
-          <Plus :size="14" />
-          <span>Add Logical-System</span>
-        </button>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Order</th>
+              <th>Logical-System Name</th>
+              <th>Applicable Routers</th>
+              <th>Description</th>
+              <th>Status</th>
+              <th v-if="canWrite">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!filteredLogicalSystems.length">
+              <td colspan="6" class="empty-cell">
+                No custom <code>logical-systems</code> defined yet. Click <strong>New Logical-System</strong> or use
+                <strong>Scan Dict</strong> on a Border Router.
+              </td>
+            </tr>
+            <tr v-for="ls in filteredLogicalSystems" :key="ls.id">
+              <td class="mono">{{ ls.sort_order }}</td>
+              <td><strong class="mono">{{ ls.name }}</strong></td>
+              <td style="font-size: 12.5px">{{ formatRouterScope(ls.router_ids_json) }}</td>
+              <td>{{ ls.description || '-' }}</td>
+              <td>
+                <span class="badge" :class="ls.enabled ? 'badge-success' : 'badge-neutral'">
+                  {{ ls.enabled ? 'Enabled' : 'Disabled' }}
+                </span>
+              </td>
+              <td v-if="canWrite">
+                <div style="display: flex; gap: 6px">
+                  <button class="btn btn-sm" @click="openEditLS(ls)">
+                    <Pencil :size="13" />
+                    <span>Edit</span>
+                  </button>
+                  <button class="btn btn-danger btn-sm" @click="removeLS(ls.id)">
+                    <Trash2 :size="13" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>Order</th>
-            <th>Logical-System Name</th>
-            <th>Applicable Routers</th>
-            <th>Description</th>
-            <th>Status</th>
-            <th v-if="canWrite">Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="!logicalSystems.length">
-            <td colspan="6" style="text-align: center; padding: 24px; color: var(--text-muted)">
-              No custom <code>logical-systems</code> defined yet (Peers can still use Global/Root context, or click "Add Logical-System" / "Scan Dict" on a Router).
-            </td>
-          </tr>
-          <tr v-for="ls in logicalSystems" :key="ls.id">
-            <td class="mono">{{ ls.sort_order }}</td>
-            <td><strong class="mono">{{ ls.name }}</strong></td>
-            <td style="font-size: 12.5px">{{ formatRouterScope(ls.router_ids_json) }}</td>
-            <td>{{ ls.description || '-' }}</td>
-            <td>
-              <span class="badge" :class="ls.enabled ? 'badge-success' : 'badge-neutral'">
-                {{ ls.enabled ? 'Enabled' : 'Disabled' }}
-              </span>
-            </td>
-            <td v-if="canWrite">
-              <div style="display: flex; gap: 6px">
-                <button class="btn btn-sm" @click="openEditLS(ls)">Edit</button>
-                <button class="btn btn-danger btn-sm" @click="removeLS(ls.id)">
-                  <Trash2 :size="13" />
-                </button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
     </div>
 
     <!-- TAB 3: ROUTING INSTANCES -->
     <div v-if="activeTab === 'vrs'" class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px">
-        <div>
-          <strong>Routing-Instances Dictionary (`set routing-instances &lt;NAME&gt;`)</strong>
-          <div style="font-size: 12px; color: var(--text-muted)">
-            Define your custom Junos <code>routing-instances</code> (VR / VRF) names for point-and-click selection across Profiles and Peer Wizards
-          </div>
-        </div>
-        <button v-if="canWrite" class="btn btn-primary btn-sm" @click="openNewVR">
-          <Plus :size="14" />
-          <span>Add Routing-Instance</span>
-        </button>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Order</th>
+              <th>Routing-Instance Name</th>
+              <th>Instance Type</th>
+              <th>Parent Logical-System</th>
+              <th>Applicable Routers</th>
+              <th>Description</th>
+              <th>Status</th>
+              <th v-if="canWrite">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!filteredRoutingInstances.length">
+              <td colspan="8" class="empty-cell">
+                No custom <code>routing-instances</code> defined yet. Click <strong>New Routing-Instance</strong> or use
+                <strong>Scan Dict</strong> on a Border Router.
+              </td>
+            </tr>
+            <tr v-for="vr in filteredRoutingInstances" :key="vr.id">
+              <td class="mono">{{ vr.sort_order }}</td>
+              <td><strong class="mono">{{ vr.name }}</strong></td>
+              <td><span class="badge badge-info mono">{{ vr.instance_type }}</span></td>
+              <td class="mono">{{ vr.parent_logical_system || 'Global (Root)' }}</td>
+              <td style="font-size: 12.5px">{{ formatRouterScope(vr.router_ids_json) }}</td>
+              <td>{{ vr.description || '-' }}</td>
+              <td>
+                <span class="badge" :class="vr.enabled ? 'badge-success' : 'badge-neutral'">
+                  {{ vr.enabled ? 'Enabled' : 'Disabled' }}
+                </span>
+              </td>
+              <td v-if="canWrite">
+                <div style="display: flex; gap: 6px">
+                  <button class="btn btn-sm" @click="openEditVR(vr)">
+                    <Pencil :size="13" />
+                    <span>Edit</span>
+                  </button>
+                  <button class="btn btn-danger btn-sm" @click="removeVR(vr.id)">
+                    <Trash2 :size="13" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>Order</th>
-            <th>Routing-Instance Name</th>
-            <th>Instance Type</th>
-            <th>Parent Logical-System</th>
-            <th>Applicable Routers</th>
-            <th>Description</th>
-            <th>Status</th>
-            <th v-if="canWrite">Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="!routingInstances.length">
-            <td colspan="8" style="text-align: center; padding: 24px; color: var(--text-muted)">
-              No custom <code>routing-instances</code> defined yet (Peers can use the main routing table <code>inet.0</code>, or click "Add Routing-Instance" / "Scan Dict").
-            </td>
-          </tr>
-          <tr v-for="vr in routingInstances" :key="vr.id">
-            <td class="mono">{{ vr.sort_order }}</td>
-            <td><strong class="mono">{{ vr.name }}</strong></td>
-            <td><span class="badge badge-info mono">{{ vr.instance_type }}</span></td>
-            <td class="mono">{{ vr.parent_logical_system || 'Global (Root)' }}</td>
-            <td style="font-size: 12.5px">{{ formatRouterScope(vr.router_ids_json) }}</td>
-            <td>{{ vr.description || '-' }}</td>
-            <td>
-              <span class="badge" :class="vr.enabled ? 'badge-success' : 'badge-neutral'">
-                {{ vr.enabled ? 'Enabled' : 'Disabled' }}
-              </span>
-            </td>
-            <td v-if="canWrite">
-              <div style="display: flex; gap: 6px">
-                <button class="btn btn-sm" @click="openEditVR(vr)">Edit</button>
-                <button class="btn btn-danger btn-sm" @click="removeVR(vr.id)">
-                  <Trash2 :size="13" />
-                </button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
     </div>
 
     <!-- TAB 4: BGP COMMUNITIES -->
     <div v-if="activeTab === 'communities'" class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px">
-        <strong>BGP Community Dictionary (Ordered by Sort Weight in Junos Policies)</strong>
-        <button v-if="canWrite" class="btn btn-primary btn-sm" @click="openNewComm">
-          <Plus :size="14" />
-          <span>Add BGP Community</span>
-        </button>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Order</th>
+              <th>Junos Policy Name</th>
+              <th>Community Value</th>
+              <th>Category</th>
+              <th>Applicable Scope</th>
+              <th>Description</th>
+              <th>Status</th>
+              <th v-if="canWrite">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!filteredCommunities.length">
+              <td colspan="8" class="empty-cell">
+                No BGP Communities match the selected category. Click <strong>New BGP Community</strong> to add one.
+              </td>
+            </tr>
+            <tr v-for="c in filteredCommunities" :key="c.id">
+              <td class="mono">{{ c.sort_order }}</td>
+              <td><strong class="mono">{{ c.policy_name }}</strong></td>
+              <td class="mono">{{ c.community_value || '-' }}</td>
+              <td>
+                <span
+                  class="badge"
+                  :class="
+                    c.category === 'rtbh'
+                      ? 'badge-danger'
+                      : c.category === 'ipt_advert'
+                        ? 'badge-info'
+                        : 'badge-neutral'
+                  "
+                >
+                  {{ c.category }}
+                </span>
+              </td>
+              <td class="mono">{{ c.applicable_scope || 'All (Global)' }}</td>
+              <td>{{ c.description || '-' }}</td>
+              <td>
+                <span class="badge" :class="c.enabled ? 'badge-success' : 'badge-neutral'">
+                  {{ c.enabled ? 'Enabled' : 'Disabled' }}
+                </span>
+              </td>
+              <td v-if="canWrite">
+                <div style="display: flex; gap: 6px">
+                  <button class="btn btn-sm" @click="openEditComm(c)">
+                    <Pencil :size="13" />
+                    <span>Edit</span>
+                  </button>
+                  <button class="btn btn-danger btn-sm" @click="removeCommunity(c.id)">
+                    <Trash2 :size="13" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>Order</th>
-            <th>Junos Policy Name</th>
-            <th>Community Value</th>
-            <th>Category</th>
-            <th>Applicable Scope</th>
-            <th>Description</th>
-            <th>Status</th>
-            <th v-if="canWrite">Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="c in communities" :key="c.id">
-            <td class="mono">{{ c.sort_order }}</td>
-            <td><strong class="mono">{{ c.policy_name }}</strong></td>
-            <td class="mono">{{ c.community_value || '-' }}</td>
-            <td>
-              <span
-                class="badge"
-                :class="
-                  c.category === 'rtbh'
-                    ? 'badge-danger'
-                    : c.category === 'ipt_advert'
-                      ? 'badge-info'
-                      : 'badge-neutral'
-                "
-              >
-                {{ c.category }}
-              </span>
-            </td>
-            <td class="mono">{{ c.applicable_scope || 'All (Global)' }}</td>
-            <td>{{ c.description }}</td>
-            <td>
-              <span class="badge" :class="c.enabled ? 'badge-success' : 'badge-neutral'">
-                {{ c.enabled ? 'Enabled' : 'Disabled' }}
-              </span>
-            </td>
-            <td v-if="canWrite">
-              <div style="display: flex; gap: 6px">
-                <button class="btn btn-sm" @click="openEditComm(c)">Edit</button>
-                <button class="btn btn-danger btn-sm" @click="removeCommunity(c.id)">
-                  <Trash2 :size="13" />
-                </button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
     </div>
 
     <!-- TAB 5: PRODUCT PROFILES -->
     <div v-if="activeTab === 'profiles'" class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px">
-        <strong>Cross-Router IPT Product Line Presets</strong>
-        <button v-if="canWrite" class="btn btn-primary btn-sm" @click="openNewProfile">
-          <Plus :size="14" />
-          <span>Add Product Profile</span>
-        </button>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Profile Code</th>
+              <th>Display Name</th>
+              <th>Default LSYS / VR</th>
+              <th>DEST Tag</th>
+              <th>Local-Pref (In / RTBH)</th>
+              <th>Mask Bounds</th>
+              <th>Preset Communities</th>
+              <th v-if="canWrite">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!profiles.length">
+              <td colspan="8" class="empty-cell">
+                No product profiles defined yet. Click <strong>New Product Profile</strong> to create a quick-fill preset.
+              </td>
+            </tr>
+            <tr v-for="p in profiles" :key="p.id">
+              <td><strong class="mono">{{ p.code }}</strong></td>
+              <td>{{ p.display_name }}</td>
+              <td class="mono">
+                LS: {{ p.default_logical_system || 'Global' }} | VR: {{ p.default_routing_instance || 'Main' }}
+              </td>
+              <td class="mono">{{ p.dest_tag || '-' }}</td>
+              <td class="mono">{{ p.local_pref_import }} / {{ p.local_pref_rtbh }}</td>
+              <td class="mono">
+                v4: /{{ p.allow_len_v4_min }}-/{{ p.allow_len_v4_max }} &middot; v6: /{{ p.allow_len_v6_min }}-/{{
+                  p.allow_len_v6_max
+                }}
+              </td>
+              <td>
+                <span class="badge badge-neutral">
+                  {{ parseJSONArray(p.default_community_ids_json).length }} selected
+                </span>
+              </td>
+              <td v-if="canWrite">
+                <div style="display: flex; gap: 6px">
+                  <button class="btn btn-sm" @click="openEditProfile(p)">
+                    <Pencil :size="13" />
+                    <span>Edit</span>
+                  </button>
+                  <button class="btn btn-danger btn-sm" @click="removeProfile(p.id)">
+                    <Trash2 :size="13" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>Profile Code</th>
-            <th>Display Name</th>
-            <th>Default LSYS / VR</th>
-            <th>DEST Tag</th>
-            <th>Local-Pref (In / RTBH)</th>
-            <th>Mask Bounds</th>
-            <th>Preset Communities</th>
-            <th v-if="canWrite">Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="!profiles.length">
-            <td colspan="8" style="text-align: center; padding: 24px; color: var(--text-muted)">
-              No product profiles defined yet. Create reusable presets combining your defined Logical-Systems, Routing-Instances, and BGP Communities.
-            </td>
-          </tr>
-          <tr v-for="p in profiles" :key="p.id">
-            <td><strong class="mono">{{ p.code }}</strong></td>
-            <td>{{ p.display_name }}</td>
-            <td class="mono">
-              LS: {{ p.default_logical_system || 'Global' }} | VR: {{ p.default_routing_instance || 'Main' }}
-            </td>
-            <td class="mono">{{ p.dest_tag || '-' }}</td>
-            <td class="mono">{{ p.local_pref_import }} / {{ p.local_pref_rtbh }}</td>
-            <td class="mono">
-              v4: /{{ p.allow_len_v4_min }}-/{{ p.allow_len_v4_max }} · v6: /{{ p.allow_len_v6_min }}-/{{
-                p.allow_len_v6_max
-              }}
-            </td>
-            <td>{{ parseJSONArray(p.default_community_ids_json).length }} selected</td>
-            <td v-if="canWrite">
-              <div style="display: flex; gap: 6px">
-                <button class="btn btn-sm" @click="openEditProfile(p)">Edit</button>
-                <button class="btn btn-danger btn-sm" @click="removeProfile(p.id)">
-                  <Trash2 :size="13" />
-                </button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
     </div>
 
-    <!-- MODAL: ROUTER -->
+    <!-- ==================== MODAL 1: BORDER ROUTER ==================== -->
     <div v-if="showRouterModal" class="modal-backdrop" @click.self="showRouterModal = false">
-      <div class="modal-panel">
+      <div class="modal-panel modal-lg">
         <div class="modal-header">
-          <strong>{{ editingRouterId ? 'Edit Border Router' : 'Register Border Router' }}</strong>
-          <button class="btn btn-sm" @click="showRouterModal = false">Close</button>
-        </div>
-        <form @submit.prevent="saveRouter">
-          <div class="modal-body" style="display: flex; flex-direction: column; gap: 14px">
-            <div class="form-grid">
-              <div class="form-field">
-                <label>Router Hostname *</label>
-                <input v-model="routerForm.name" class="input mono" placeholder="e.g. edge-rtr-01" required />
-              </div>
-              <div class="form-field">
-                <label>Site / POP Code</label>
-                <input v-model="routerForm.site_code" class="input mono" placeholder="e.g. POP1" />
-              </div>
-              <div class="form-field">
-                <label>Management IP / FQDN *</label>
-                <input v-model="routerForm.host" class="input mono" placeholder="10.255.0.10" required />
-              </div>
-              <div class="form-field">
-                <label>SSH NETCONF Port</label>
-                <input v-model.number="routerForm.netconf_port" type="number" class="input mono" />
-              </div>
-              <div class="form-field">
-                <label>Outbound Source / Loopback IP (Optional Override)</label>
-                <input
-                  v-model="routerForm.source_ip"
-                  class="input mono"
-                  :placeholder="globalDefaultSourceIP ? `Inherit global (${globalDefaultSourceIP})` : 'Blank = OS routing default, or e.g. 10.255.255.10'"
-                />
-              </div>
-              <div class="form-field">
-                <label>Restricted Username *</label>
-                <input v-model="routerForm.username" class="input mono" required />
-              </div>
-              <div class="form-field">
-                <label>Authentication Type</label>
-                <select v-model="routerForm.auth_type" class="select">
-                  <option value="ssh_key">SSH Private Key (Ed25519 Recommended)</option>
-                  <option value="password">Password</option>
-                </select>
-              </div>
+          <div class="modal-title-group">
+            <div class="modal-icon">
+              <Server :size="18" />
             </div>
-
-            <div class="form-field">
-              <label>Connected IPT Upstreams Summary</label>
-              <input v-model="routerForm.ipt_summary" class="input" placeholder="Optional upstream transit notes for turn-up selection" />
-            </div>
-
-            <div class="form-field">
-              <label>
-                {{ routerForm.auth_type === 'ssh_key' ? 'SSH Private Key' : 'SSH Password' }}
-                {{ editingRouterId ? '(Leave blank to keep existing encrypted credential)' : '*' }}
-              </label>
-              <textarea
-                v-model="routerForm.credential"
-                rows="3"
-                class="textarea mono"
-                :required="!editingRouterId"
-                placeholder="Encrypted at rest using AES-256-GCM; never echoed back in API responses."
-              />
-            </div>
-
-            <div class="form-grid">
-              <div class="form-field">
-                <label>Select Logical-Systems on This Router (From Dictionary)</label>
-                <div class="card" style="padding: 10px; max-height: 130px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px">
-                  <span v-if="!logicalSystems.length" style="font-size: 12px; color: var(--text-muted)">
-                    No Logical-Systems defined yet (define in Logical-Systems tab or use "Scan Dict" after saving).
-                  </span>
-                  <label
-                    v-for="ls in logicalSystems"
-                    :key="ls.id"
-                    style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 400"
-                  >
-                    <input v-model="routerForm.selected_lsys" type="checkbox" :value="ls.name" />
-                    <span class="mono">{{ ls.name }}</span>
-                  </label>
-                </div>
-              </div>
-
-              <div class="form-field">
-                <label>Select Routing-Instances on This Router (From Dictionary)</label>
-                <div class="card" style="padding: 10px; max-height: 130px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px">
-                  <span v-if="!routingInstances.length" style="font-size: 12px; color: var(--text-muted)">
-                    No Routing-Instances defined yet (define in Routing-Instances tab or use "Scan Dict" after saving).
-                  </span>
-                  <label
-                    v-for="vr in routingInstances"
-                    :key="vr.id"
-                    style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 400"
-                  >
-                    <input v-model="routerForm.selected_vrs" type="checkbox" :value="vr.name" />
-                    <span class="mono">{{ vr.name }}</span>
-                  </label>
-                </div>
-              </div>
-            </div>
-
-            <div style="display: flex; gap: 20px; align-items: center; flex-wrap: wrap">
-              <div class="form-field" style="max-width: 200px">
-                <label>Commit Timeout (Sec)</label>
-                <input v-model.number="routerForm.commit_timeout_sec" type="number" class="input mono" />
-              </div>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; margin-top: 18px">
-                <input v-model="routerForm.commit_sync" type="checkbox" />
-                <span>Enable Dual-RE <code>commit synchronize</code></span>
-              </label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; margin-top: 18px">
-                <input v-model="routerForm.enabled" type="checkbox" />
-                <span>Router Enabled</span>
-              </label>
+            <div>
+              <h3 class="modal-title">{{ editingRouterId ? 'Edit Border Router' : 'Register Border Router' }}</h3>
+              <p class="modal-subtitle">Configure Junos SSH NETCONF transport, Loopback Source IP, and bound dictionaries</p>
             </div>
           </div>
+          <button type="button" class="btn btn-icon" title="Close" @click="showRouterModal = false">
+            <X :size="15" />
+          </button>
+        </div>
+
+        <form @submit.prevent="saveRouter">
+          <div class="modal-body">
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">1. Router Identity &amp; Management Endpoint</span>
+                <span class="form-section-desc">Hostname, site POP, and NETCONF TCP endpoint</span>
+              </div>
+
+              <div class="form-row-3">
+                <div class="form-field">
+                  <label><span>Router Hostname <span class="req">*</span></span></label>
+                  <input v-model="routerForm.name" class="input mono" placeholder="e.g. edge-rtr-01" required />
+                  <span class="field-hint">Display hostname in templates &amp; audit logs.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>Site / POP Code</span></label>
+                  <input v-model="routerForm.site_code" class="input mono" placeholder="e.g. POP1" />
+                  <span class="field-hint">Optional metro or data center tag.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>IPT Upstream Summary</span></label>
+                  <input v-model="routerForm.ipt_summary" class="input" placeholder="e.g. Blended Transit Border" />
+                  <span class="field-hint">Shown during Peer Turn-Up router selection.</span>
+                </div>
+              </div>
+
+              <div class="form-row-3">
+                <div class="form-field">
+                  <label><span>Management IP / FQDN <span class="req">*</span></span></label>
+                  <input v-model="routerForm.host" class="input mono" placeholder="10.255.0.10" required />
+                  <span class="field-hint">Reachable IPv4/IPv6 address or hostname.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>SSH NETCONF Port</span></label>
+                  <input v-model.number="routerForm.netconf_port" type="number" min="1" max="65535" class="input mono" />
+                  <span class="field-hint">Standard Junos NETCONF port is <code>830</code>.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>Outbound Source / Loopback IP</span></label>
+                  <input
+                    v-model="routerForm.source_ip"
+                    class="input mono"
+                    :placeholder="globalDefaultSourceIP ? `Global (${globalDefaultSourceIP})` : 'Auto (OS Route)'"
+                  />
+                  <span class="field-hint">Local server IP bound for router <code>lo0</code> ACLs.</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">2. SSH NETCONF Authentication</span>
+                <span class="form-section-desc">Encrypted at rest via AES-256-GCM; never echoed back</span>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label><span>Restricted Junos Username <span class="req">*</span></span></label>
+                  <input v-model="routerForm.username" class="input mono" required />
+                  <span class="field-hint">Login account restricted to <code>policy-options</code>.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>Authentication Method</span></label>
+                  <select v-model="routerForm.auth_type" class="select">
+                    <option value="ssh_key">SSH Private Key (Ed25519 / RSA Recommended)</option>
+                    <option value="password">Username &amp; Password</option>
+                  </select>
+                  <span class="field-hint">Supports SSH key or password over NETCONF SSH.</span>
+                </div>
+              </div>
+
+              <div class="form-field">
+                <label>
+                  <span>
+                    {{ routerForm.auth_type === 'ssh_key' ? 'SSH Private Key PEM' : 'SSH Account Password' }}
+                    <span v-if="!editingRouterId" class="req">*</span>
+                  </span>
+                </label>
+                <textarea
+                  v-if="routerForm.auth_type === 'ssh_key'"
+                  v-model="routerForm.credential"
+                  rows="3"
+                  class="textarea mono"
+                  :required="!editingRouterId"
+                  :placeholder="
+                    editingRouterId
+                      ? 'Leave blank to retain existing encrypted private key'
+                      : '-----BEGIN OPENSSH PRIVATE KEY-----'
+                  "
+                />
+                <input
+                  v-else
+                  v-model="routerForm.credential"
+                  type="password"
+                  class="input mono"
+                  autocomplete="new-password"
+                  :required="!editingRouterId"
+                  :placeholder="
+                    editingRouterId
+                      ? 'Leave blank to retain existing encrypted password'
+                      : 'Enter SSH / NETCONF password'
+                  "
+                />
+              </div>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">3. Bound Dictionaries &amp; Commit Behavior</span>
+                <span class="form-section-desc">Optional router-level LSYS / VR scoping and Dual-RE commit</span>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label><span>Logical-Systems on This Router</span></label>
+                  <div
+                    class="card"
+                    style="padding: 10px 12px; max-height: 130px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px"
+                  >
+                    <span v-if="!logicalSystems.length" class="field-hint">
+                      No Logical-Systems defined yet (use <strong>Scan Dict</strong> after saving or add under Logical-Systems).
+                    </span>
+                    <label
+                      v-for="ls in logicalSystems"
+                      :key="ls.id"
+                      style="display: flex; align-items: center; gap: 8px; cursor: pointer"
+                    >
+                      <input v-model="routerForm.selected_lsys" type="checkbox" :value="ls.name" />
+                      <span class="mono" style="font-size: 12.5px">{{ ls.name }}</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <label><span>Routing-Instances on This Router</span></label>
+                  <div
+                    class="card"
+                    style="padding: 10px 12px; max-height: 130px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px"
+                  >
+                    <span v-if="!routingInstances.length" class="field-hint">
+                      No Routing-Instances defined yet (use <strong>Scan Dict</strong> after saving or add under Routing-Instances).
+                    </span>
+                    <label
+                      v-for="vr in routingInstances"
+                      :key="vr.id"
+                      style="display: flex; align-items: center; gap: 8px; cursor: pointer"
+                    >
+                      <input v-model="routerForm.selected_vrs" type="checkbox" :value="vr.name" />
+                      <span class="mono" style="font-size: 12.5px">{{ vr.name }}</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-row-3">
+                <div class="form-field">
+                  <label><span>Commit Timeout (Seconds)</span></label>
+                  <input v-model.number="routerForm.commit_timeout_sec" type="number" min="15" class="input mono" />
+                  <span class="field-hint">Recommended 120–180s for Dual-RE MX routers.</span>
+                </div>
+
+                <label class="choice-card" :class="{ 'is-checked': routerForm.commit_sync }">
+                  <input v-model="routerForm.commit_sync" type="checkbox" />
+                  <span class="choice-card-body">
+                    <span class="choice-card-title">Dual-RE `commit synchronize`</span>
+                    <span class="choice-card-sub">Synchronize candidate commit across both Routing Engines.</span>
+                  </span>
+                </label>
+
+                <label class="choice-card" :class="{ 'is-checked': routerForm.enabled }">
+                  <input v-model="routerForm.enabled" type="checkbox" />
+                  <span class="choice-card-body">
+                    <span class="choice-card-title">Router Enabled</span>
+                    <span class="choice-card-sub">Include in scheduled collection and sync pipelines.</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+          </div>
+
           <div class="modal-footer">
             <button type="button" class="btn" @click="showRouterModal = false">Cancel</button>
             <button type="submit" class="btn btn-primary">
               <Shield :size="14" />
-              <span>Save Router</span>
+              <span>{{ editingRouterId ? 'Update Router' : 'Save Border Router' }}</span>
             </button>
           </div>
         </form>
       </div>
     </div>
 
-    <!-- MODAL: LOGICAL SYSTEM -->
+    <!-- ==================== MODAL 2: LOGICAL-SYSTEM ==================== -->
     <div v-if="showLSModal" class="modal-backdrop" @click.self="showLSModal = false">
-      <div class="modal-panel" style="max-width: 560px">
+      <div class="modal-panel modal-md">
         <div class="modal-header">
-          <strong>{{ editingLSId ? 'Edit Logical-System' : 'Define Logical-System' }}</strong>
-          <button class="btn btn-sm" @click="showLSModal = false">Close</button>
+          <div class="modal-title-group">
+            <div class="modal-icon">
+              <Layers :size="18" />
+            </div>
+            <div>
+              <h3 class="modal-title">{{ editingLSId ? 'Edit Logical-System' : 'New Logical-System' }}</h3>
+              <p class="modal-subtitle">Define Junos <code>logical-systems &lt;NAME&gt;</code> under Border Routers</p>
+            </div>
+          </div>
+          <button type="button" class="btn btn-icon" title="Close" @click="showLSModal = false">
+            <X :size="15" />
+          </button>
         </div>
+
         <form @submit.prevent="saveLS">
-          <div class="modal-body" style="display: flex; flex-direction: column; gap: 14px">
-            <div class="form-grid">
-              <div class="form-field">
-                <label>Junos Logical-System Name *</label>
-                <input v-model="lsForm.name" class="input mono" placeholder="e.g. LS-TRANSIT-01" required />
+          <div class="modal-body">
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">1. Identifier &amp; Description</span>
+              </div>
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label><span>Junos Logical-System Name <span class="req">*</span></span></label>
+                  <input v-model="lsForm.name" class="input mono" placeholder="e.g. LS-TRANSIT-01" required />
+                  <span class="field-hint">Exact Junos <code>logical-systems</code> stanza identifier.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>Display Sort Order</span></label>
+                  <input v-model.number="lsForm.sort_order" type="number" class="input mono" />
+                  <span class="field-hint">Lower numbers appear first in dropdown lists.</span>
+                </div>
               </div>
               <div class="form-field">
-                <label>Sort Order</label>
-                <input v-model.number="lsForm.sort_order" type="number" class="input mono" />
+                <label><span>Operational Description</span></label>
+                <input v-model="lsForm.description" class="input" placeholder="Purpose or upstream transit partition note" />
               </div>
             </div>
 
-            <div class="form-field">
-              <label>Applicable Routers (Leave all unchecked = Available on All Routers)</label>
-              <div class="card" style="padding: 10px; display: flex; flex-direction: column; gap: 6px; max-height: 150px; overflow-y: auto">
-                <span v-if="!routers.length" style="font-size: 12px; color: var(--text-muted)">
-                  Applies to all routers automatically.
-                </span>
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">2. Applicable Border Routers</span>
+                <span class="form-section-desc">Leave unchecked for all routers</span>
+              </div>
+              <div v-if="!routers.length" class="field-hint">
+                No border routers registered yet — this Logical-System will apply globally across all templates.
+              </div>
+              <div v-else class="choice-grid">
                 <label
                   v-for="r in routers"
                   :key="r.id"
-                  style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 400"
+                  class="choice-card"
+                  :class="{ 'is-checked': lsForm.router_ids.includes(r.id) }"
                 >
                   <input v-model="lsForm.router_ids" type="checkbox" :value="r.id" />
-                  <span class="mono">{{ r.site_code ? `[${r.site_code}] ` : '' }}{{ r.name }}</span>
+                  <span class="choice-card-body">
+                    <span class="choice-card-title mono">{{ r.name }}</span>
+                    <span class="choice-card-sub">{{ r.site_code || 'GLOBAL' }} &middot; {{ r.host }}</span>
+                  </span>
                 </label>
               </div>
-            </div>
 
-            <div class="form-field">
-              <label>Description</label>
-              <input v-model="lsForm.description" class="input" placeholder="Purpose or upstream transit group description" />
+              <label class="choice-card" :class="{ 'is-checked': lsForm.enabled }">
+                <input v-model="lsForm.enabled" type="checkbox" />
+                <span class="choice-card-body">
+                  <span class="choice-card-title">Enabled for Selection</span>
+                  <span class="choice-card-sub">Available in Product Profiles and BGP Peer Turn-Up Wizard.</span>
+                </span>
+              </label>
             </div>
-
-            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
-              <input v-model="lsForm.enabled" type="checkbox" />
-              <span>Enabled for selection in Peer Wizard &amp; Profiles</span>
-            </label>
           </div>
+
           <div class="modal-footer">
             <button type="button" class="btn" @click="showLSModal = false">Cancel</button>
             <button type="submit" class="btn btn-primary">Save Logical-System</button>
@@ -1115,70 +1357,104 @@ onMounted(loadAll)
       </div>
     </div>
 
-    <!-- MODAL: ROUTING INSTANCE -->
+    <!-- ==================== MODAL 3: ROUTING-INSTANCE ==================== -->
     <div v-if="showVRModal" class="modal-backdrop" @click.self="showVRModal = false">
-      <div class="modal-panel" style="max-width: 600px">
+      <div class="modal-panel modal-md">
         <div class="modal-header">
-          <strong>{{ editingVRId ? 'Edit Routing-Instance' : 'Define Routing-Instance' }}</strong>
-          <button class="btn btn-sm" @click="showVRModal = false">Close</button>
+          <div class="modal-title-group">
+            <div class="modal-icon">
+              <GitBranch :size="18" />
+            </div>
+            <div>
+              <h3 class="modal-title">{{ editingVRId ? 'Edit Routing-Instance' : 'New Routing-Instance' }}</h3>
+              <p class="modal-subtitle">Define Junos <code>routing-instances &lt;NAME&gt;</code> under Border Routers</p>
+            </div>
+          </div>
+          <button type="button" class="btn btn-icon" title="Close" @click="showVRModal = false">
+            <X :size="15" />
+          </button>
         </div>
+
         <form @submit.prevent="saveVR">
-          <div class="modal-body" style="display: flex; flex-direction: column; gap: 14px">
-            <div class="form-grid">
-              <div class="form-field">
-                <label>Junos Routing-Instance Name *</label>
-                <input v-model="vrForm.name" class="input mono" placeholder="e.g. VR-GLOBAL-DIA" required />
+          <div class="modal-body">
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">1. Instance Identifier &amp; Hierarchy</span>
               </div>
-              <div class="form-field">
-                <label>Instance Type</label>
-                <select v-model="vrForm.instance_type" class="select">
-                  <option value="virtual-router">virtual-router</option>
-                  <option value="vrf">vrf</option>
-                  <option value="forwarding">forwarding</option>
-                </select>
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label><span>Routing-Instance Name <span class="req">*</span></span></label>
+                  <input v-model="vrForm.name" class="input mono" placeholder="e.g. VR-GLOBAL-DIA" required />
+                  <span class="field-hint">Exact Junos <code>routing-instances</code> stanza name.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>Instance Type</span></label>
+                  <select v-model="vrForm.instance_type" class="select mono">
+                    <option value="virtual-router">virtual-router</option>
+                    <option value="vrf">vrf</option>
+                    <option value="forwarding">forwarding</option>
+                  </select>
+                  <span class="field-hint">Junos routing-instance type attribute.</span>
+                </div>
               </div>
-              <div class="form-field">
-                <label>Parent Logical-System</label>
-                <select v-model="vrForm.parent_logical_system" class="select mono">
-                  <option value="">Global / Root (No Parent LSYS)</option>
-                  <option v-for="ls in logicalSystems" :key="ls.id" :value="ls.name">
-                    {{ ls.name }}
-                  </option>
-                </select>
+
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label><span>Parent Logical-System</span></label>
+                  <select v-model="vrForm.parent_logical_system" class="select mono">
+                    <option value="">Global / Root (No Parent LSYS)</option>
+                    <option v-for="ls in logicalSystems" :key="ls.id" :value="ls.name">
+                      {{ ls.name }}
+                    </option>
+                  </select>
+                  <span class="field-hint">Filters VR list when a Logical-System is chosen.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>Display Sort Order</span></label>
+                  <input v-model.number="vrForm.sort_order" type="number" class="input mono" />
+                  <span class="field-hint">Lower numbers appear first in dropdown lists.</span>
+                </div>
               </div>
+
               <div class="form-field">
-                <label>Sort Order</label>
-                <input v-model.number="vrForm.sort_order" type="number" class="input mono" />
+                <label><span>Operational Description</span></label>
+                <input v-model="vrForm.description" class="input" placeholder="Routing table or service tier description" />
               </div>
             </div>
 
-            <div class="form-field">
-              <label>Applicable Routers (Leave all unchecked = Available on All Routers)</label>
-              <div class="card" style="padding: 10px; display: flex; flex-direction: column; gap: 6px; max-height: 150px; overflow-y: auto">
-                <span v-if="!routers.length" style="font-size: 12px; color: var(--text-muted)">
-                  Applies to all routers automatically.
-                </span>
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">2. Applicable Border Routers</span>
+                <span class="form-section-desc">Leave unchecked for all routers</span>
+              </div>
+              <div v-if="!routers.length" class="field-hint">
+                No border routers registered yet — this Routing-Instance will apply globally across all templates.
+              </div>
+              <div v-else class="choice-grid">
                 <label
                   v-for="r in routers"
                   :key="r.id"
-                  style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 400"
+                  class="choice-card"
+                  :class="{ 'is-checked': vrForm.router_ids.includes(r.id) }"
                 >
                   <input v-model="vrForm.router_ids" type="checkbox" :value="r.id" />
-                  <span class="mono">{{ r.site_code ? `[${r.site_code}] ` : '' }}{{ r.name }}</span>
+                  <span class="choice-card-body">
+                    <span class="choice-card-title mono">{{ r.name }}</span>
+                    <span class="choice-card-sub">{{ r.site_code || 'GLOBAL' }} &middot; {{ r.host }}</span>
+                  </span>
                 </label>
               </div>
-            </div>
 
-            <div class="form-field">
-              <label>Description</label>
-              <input v-model="vrForm.description" class="input" placeholder="Routing table / VRF service description" />
+              <label class="choice-card" :class="{ 'is-checked': vrForm.enabled }">
+                <input v-model="vrForm.enabled" type="checkbox" />
+                <span class="choice-card-body">
+                  <span class="choice-card-title">Enabled for Selection</span>
+                  <span class="choice-card-sub">Available in Product Profiles and BGP Peer Turn-Up Wizard.</span>
+                </span>
+              </label>
             </div>
-
-            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
-              <input v-model="vrForm.enabled" type="checkbox" />
-              <span>Enabled for selection in Peer Wizard &amp; Profiles</span>
-            </label>
           </div>
+
           <div class="modal-footer">
             <button type="button" class="btn" @click="showVRModal = false">Cancel</button>
             <button type="submit" class="btn btn-primary">Save Routing-Instance</button>
@@ -1187,54 +1463,86 @@ onMounted(loadAll)
       </div>
     </div>
 
-    <!-- MODAL: COMMUNITY -->
+    <!-- ==================== MODAL 4: BGP COMMUNITY ==================== -->
     <div v-if="showCommModal" class="modal-backdrop" @click.self="showCommModal = false">
-      <div class="modal-panel" style="max-width: 580px">
+      <div class="modal-panel modal-md">
         <div class="modal-header">
-          <strong>{{ editingCommId ? 'Edit BGP Community' : 'Define BGP Community' }}</strong>
-          <button class="btn btn-sm" @click="showCommModal = false">Close</button>
-        </div>
-        <form @submit.prevent="saveCommunity">
-          <div class="modal-body" style="display: flex; flex-direction: column; gap: 12px">
-            <div class="form-grid">
-              <div class="form-field">
-                <label>Junos Policy Community Name *</label>
-                <input v-model="commForm.policy_name" class="input mono" placeholder="e.g. COMM-UPSTREAM-01" required />
-              </div>
-              <div class="form-field">
-                <label>Standard / Extended Value</label>
-                <input v-model="commForm.community_value" class="input mono" placeholder="e.g. 65000:100" />
-              </div>
-              <div class="form-field">
-                <label>Category</label>
-                <select v-model="commForm.category" class="select">
-                  <option value="ipt_advert">ipt_advert (Upstream IPT Advertise)</option>
-                  <option value="customer_tag">customer_tag (Customer Classification)</option>
-                  <option value="rtbh">rtbh (Blackhole Discard)</option>
-                  <option value="other">other</option>
-                </select>
-              </div>
-              <div class="form-field">
-                <label>Sort Order Weight</label>
-                <input v-model.number="commForm.sort_order" type="number" class="input mono" />
-              </div>
+          <div class="modal-title-group">
+            <div class="modal-icon">
+              <Tags :size="18" />
             </div>
-            <div class="form-field">
-              <label>Applicable Scope (Select from Defined LSYS / VR or Global)</label>
-              <select v-model="commForm.applicable_scope" class="select mono">
-                <option value="">All Scopes (Global)</option>
-                <option v-for="sc in scopeDropdownOptions" :key="sc" :value="sc">{{ sc }}</option>
-              </select>
+            <div>
+              <h3 class="modal-title">{{ editingCommId ? 'Edit BGP Community' : 'New BGP Community' }}</h3>
+              <p class="modal-subtitle">Define Junos <code>policy-options community</code> tag and sort priority</p>
             </div>
-            <div class="form-field">
-              <label>Operational Description</label>
-              <input v-model="commForm.description" class="input" placeholder="Advertise customer routes toward upstream peer" />
-            </div>
-            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
-              <input v-model="commForm.enabled" type="checkbox" />
-              <span>Selectable in Peer Turn-Up Wizard</span>
-            </label>
           </div>
+          <button type="button" class="btn btn-icon" title="Close" @click="showCommModal = false">
+            <X :size="15" />
+          </button>
+        </div>
+
+        <form @submit.prevent="saveCommunity">
+          <div class="modal-body">
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">1. Junos Community Definition</span>
+              </div>
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label><span>Junos Policy Name <span class="req">*</span></span></label>
+                  <input v-model="commForm.policy_name" class="input mono" placeholder="e.g. COMM-UPSTREAM-01" required />
+                  <span class="field-hint">Referenced in <code>then community + &lt;NAME&gt;</code>.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>Community Members Value</span></label>
+                  <input v-model="commForm.community_value" class="input mono" placeholder="e.g. 65000:100" />
+                  <span class="field-hint">Standard, large, or extended BGP community string.</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">2. Category, Scope &amp; Ordering</span>
+              </div>
+              <div class="form-row-3">
+                <div class="form-field">
+                  <label><span>Category</span></label>
+                  <select v-model="commForm.category" class="select">
+                    <option value="ipt_advert">ipt_advert (Upstream Advertise)</option>
+                    <option value="customer_tag">customer_tag (Origin Tag)</option>
+                    <option value="rtbh">rtbh (Blackhole Discard)</option>
+                    <option value="other">other</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label><span>Applicable Scope</span></label>
+                  <select v-model="commForm.applicable_scope" class="select mono">
+                    <option value="">All Scopes (Global)</option>
+                    <option v-for="sc in scopeDropdownOptions" :key="sc" :value="sc">{{ sc }}</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label><span>Sort Weight</span></label>
+                  <input v-model.number="commForm.sort_order" type="number" class="input mono" />
+                </div>
+              </div>
+
+              <div class="form-field">
+                <label><span>Operational Description</span></label>
+                <input v-model="commForm.description" class="input" placeholder="Describe upstream routing or traffic engineering action" />
+              </div>
+
+              <label class="choice-card" :class="{ 'is-checked': commForm.enabled }">
+                <input v-model="commForm.enabled" type="checkbox" />
+                <span class="choice-card-body">
+                  <span class="choice-card-title">Selectable in Peer Turn-Up Wizard</span>
+                  <span class="choice-card-sub">Show this community in Product Profiles and Peer Turn-Up Step 3.</span>
+                </span>
+              </label>
+            </div>
+          </div>
+
           <div class="modal-footer">
             <button type="button" class="btn" @click="showCommModal = false">Cancel</button>
             <button type="submit" class="btn btn-primary">Save Community</button>
@@ -1243,89 +1551,139 @@ onMounted(loadAll)
       </div>
     </div>
 
-    <!-- MODAL: PRODUCT PROFILE -->
+    <!-- ==================== MODAL 5: PRODUCT PROFILE ==================== -->
     <div v-if="showProfileModal" class="modal-backdrop" @click.self="showProfileModal = false">
-      <div class="modal-panel">
+      <div class="modal-panel modal-lg">
         <div class="modal-header">
-          <strong>{{ editingProfileId ? 'Edit Product Profile' : 'Create Product Profile' }}</strong>
-          <button class="btn btn-sm" @click="showProfileModal = false">Close</button>
+          <div class="modal-title-group">
+            <div class="modal-icon">
+              <Sliders :size="18" />
+            </div>
+            <div>
+              <h3 class="modal-title">{{ editingProfileId ? 'Edit Product Profile' : 'New Product Profile' }}</h3>
+              <p class="modal-subtitle">Reusable quick-fill template for Logical-System, Routing-Instance, Local-Pref, and BGP Communities</p>
+            </div>
+          </div>
+          <button type="button" class="btn btn-icon" title="Close" @click="showProfileModal = false">
+            <X :size="15" />
+          </button>
         </div>
+
         <form @submit.prevent="saveProfile">
-          <div class="modal-body" style="display: flex; flex-direction: column; gap: 14px">
-            <div class="form-grid">
-              <div class="form-field">
-                <label>Profile Code *</label>
-                <input v-model="profileForm.code" class="input mono" placeholder="e.g. GLOBAL-DIA" required />
+          <div class="modal-body">
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">1. Profile Identity &amp; Default Routing Context</span>
               </div>
-              <div class="form-field">
-                <label>Display Name *</label>
-                <input v-model="profileForm.display_name" class="input" placeholder="e.g. International Blended Transit" required />
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label><span>Profile Code <span class="req">*</span></span></label>
+                  <input v-model="profileForm.code" class="input mono" placeholder="e.g. GLOBAL-DIA" required />
+                  <span class="field-hint">Short preset code shown in Peer Turn-Up Wizard.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>Display Name <span class="req">*</span></span></label>
+                  <input v-model="profileForm.display_name" class="input" placeholder="e.g. Blended International Transit" required />
+                  <span class="field-hint">Descriptive product tier name for operators.</span>
+                </div>
               </div>
-              <div class="form-field">
-                <label>Default Logical-System</label>
-                <select v-model="profileForm.default_logical_system" class="select mono">
-                  <option value="">Global / Root (No Logical-System)</option>
-                  <option v-for="ls in logicalSystems" :key="ls.id" :value="ls.name">{{ ls.name }}</option>
-                </select>
-              </div>
-              <div class="form-field">
-                <label>Default Routing-Instance</label>
-                <select v-model="profileForm.default_routing_instance" class="select mono">
-                  <option value="">Main Routing Table (inet.0 / None)</option>
-                  <option v-for="vr in profileVROptions" :key="vr.id" :value="vr.name">{{ vr.name }}</option>
-                </select>
-              </div>
-              <div class="form-field">
-                <label>Interface DEST= Tag</label>
-                <input v-model="profileForm.dest_tag" class="input mono" placeholder="e.g. TRANSIT" />
-              </div>
-              <div class="form-field">
-                <label>Default RTBH Community</label>
-                <select v-model="profileForm.rtbh_community_id" class="select">
-                  <option v-for="rc in rtbhCommunities" :key="rc.id" :value="rc.id">
-                    {{ rc.policy_name }} ({{ rc.community_value }})
-                  </option>
-                </select>
-              </div>
-              <div class="form-field">
-                <label>Inbound Local-Pref</label>
-                <input v-model.number="profileForm.local_pref_import" type="number" class="input mono" />
-              </div>
-              <div class="form-field">
-                <label>RTBH Local-Pref</label>
-                <input v-model.number="profileForm.local_pref_rtbh" type="number" class="input mono" />
+
+              <div class="form-row-3">
+                <div class="form-field">
+                  <label><span>Default Logical-System</span></label>
+                  <select v-model="profileForm.default_logical_system" class="select mono">
+                    <option value="">Global / Root (None)</option>
+                    <option v-for="ls in logicalSystems" :key="ls.id" :value="ls.name">{{ ls.name }}</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label><span>Default Routing-Instance</span></label>
+                  <select v-model="profileForm.default_routing_instance" class="select mono">
+                    <option value="">Main Table (inet.0 / None)</option>
+                    <option v-for="vr in profileVROptions" :key="vr.id" :value="vr.name">{{ vr.name }}</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label><span>Interface DEST= Tag</span></label>
+                  <input v-model="profileForm.dest_tag" class="input mono" placeholder="e.g. TRANSIT" />
+                </div>
               </div>
             </div>
 
-            <div class="form-field">
-              <label>Default Pre-Selected BGP Communities</label>
-              <div
-                style="
-                  display: grid;
-                  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-                  gap: 8px;
-                  padding: 12px;
-                  border: 1px solid var(--border-subtle);
-                  border-radius: 8px;
-                "
-              >
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">2. Policy Attributes &amp; Prefix Length Bounds</span>
+              </div>
+              <div class="form-row-3">
+                <div class="form-field">
+                  <label><span>Default RTBH Community</span></label>
+                  <select v-model="profileForm.rtbh_community_id" class="select mono">
+                    <option :value="null">-- None --</option>
+                    <option v-for="rc in rtbhCommunities" :key="rc.id" :value="rc.id">
+                      {{ rc.policy_name }} ({{ rc.community_value }})
+                    </option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label><span>Inbound Local-Preference</span></label>
+                  <input v-model.number="profileForm.local_pref_import" type="number" class="input mono" />
+                </div>
+                <div class="form-field">
+                  <label><span>RTBH Local-Preference</span></label>
+                  <input v-model.number="profileForm.local_pref_rtbh" type="number" class="input mono" />
+                </div>
+              </div>
+
+              <div class="form-row-4">
+                <div class="form-field">
+                  <label><span>IPv4 Min Mask</span></label>
+                  <input v-model.number="profileForm.allow_len_v4_min" type="number" min="1" max="32" class="input mono" />
+                </div>
+                <div class="form-field">
+                  <label><span>IPv4 Max Mask</span></label>
+                  <input v-model.number="profileForm.allow_len_v4_max" type="number" min="1" max="32" class="input mono" />
+                </div>
+                <div class="form-field">
+                  <label><span>IPv6 Min Mask</span></label>
+                  <input v-model.number="profileForm.allow_len_v6_min" type="number" min="1" max="128" class="input mono" />
+                </div>
+                <div class="form-field">
+                  <label><span>IPv6 Max Mask</span></label>
+                  <input v-model.number="profileForm.allow_len_v6_max" type="number" min="1" max="128" class="input mono" />
+                </div>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">3. Pre-Selected Inbound BGP Communities</span>
+                <span class="form-section-desc">{{ profileForm.default_community_ids.length }} selected</span>
+              </div>
+              <div v-if="!selectableImportCommunities.length" class="field-hint">
+                No inbound BGP Communities defined yet. Add communities under <strong>Border Routers &rarr; BGP Communities</strong>.
+              </div>
+              <div v-else class="choice-grid">
                 <label
                   v-for="c in selectableImportCommunities"
                   :key="c.id"
-                  style="display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-weight: 400"
+                  class="choice-card"
+                  :class="{ 'is-checked': profileForm.default_community_ids.includes(c.id) }"
                 >
                   <input v-model="profileForm.default_community_ids" type="checkbox" :value="c.id" />
-                  <span>
-                    <strong class="mono" style="font-size: 12px">{{ c.policy_name }}</strong>
-                    <div style="font-size: 11px; color: var(--text-muted)">{{ c.description }}</div>
+                  <span class="choice-card-body">
+                    <span class="choice-card-title mono">{{ c.policy_name }}</span>
+                    <span class="choice-card-sub">
+                      {{ c.community_value ? `${c.community_value} · ` : '' }}{{ c.description || c.category }}
+                    </span>
                   </span>
                 </label>
               </div>
             </div>
           </div>
+
           <div class="modal-footer">
             <button type="button" class="btn" @click="showProfileModal = false">Cancel</button>
-            <button type="submit" class="btn btn-primary">Save Profile</button>
+            <button type="submit" class="btn btn-primary">Save Product Profile</button>
           </div>
         </form>
       </div>

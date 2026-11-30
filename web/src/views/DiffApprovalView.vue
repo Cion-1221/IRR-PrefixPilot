@@ -14,8 +14,10 @@ const route = useRoute()
 const { canWrite } = useAuth()
 const { notify } = useToast()
 
+const customers = ref<any[]>([])
 const pendingTasks = ref<any[]>([])
 const peers = ref<any[]>([])
+const selectedCustomerId = ref<number>(0)
 const selectedTaskIds = ref<number[]>([])
 const selectedPeerId = ref<number>(0)
 const liveDiff = ref<any>(null)
@@ -26,6 +28,16 @@ const pushing = ref(false)
 const viewFormat = ref<'cidr' | 'stanza'>('cidr')
 const sideBySide = ref(true)
 const collapseUnchanged = ref(true)
+
+const filteredPendingTasks = computed(() => {
+  if (!selectedCustomerId.value) return pendingTasks.value
+  return pendingTasks.value.filter((t) => t.customer_id === selectedCustomerId.value)
+})
+
+const filteredPeers = computed(() => {
+  if (!selectedCustomerId.value) return peers.value
+  return peers.value.filter((p) => p.customer_id === selectedCustomerId.value)
+})
 
 const leftContent = computed(() => {
   if (!liveDiff.value) return ''
@@ -42,24 +54,37 @@ const rightContent = computed(() => {
 })
 
 async function loadInitial() {
-  const [tasks, peerList] = await Promise.all([
+  const [custs, tasks, peerList] = await Promise.all([
+    apiRequest<any[]>('/customers'),
     apiRequest<any[]>('/tasks/pending'),
     apiRequest<any[]>('/peers'),
   ])
+  customers.value = custs || []
   pendingTasks.value = tasks || []
   peers.value = peerList || []
 
   const qPeerId = Number(route.query.peer_id || 0)
   if (qPeerId > 0) {
     selectedPeerId.value = qPeerId
-  } else if (pendingTasks.value.length > 0) {
-    selectedPeerId.value = pendingTasks.value[0].peer_id
-  } else if (peers.value.length > 0) {
-    selectedPeerId.value = peers.value[0].id
+  } else if (filteredPendingTasks.value.length > 0) {
+    selectedPeerId.value = filteredPendingTasks.value[0].peer_id
+  } else if (filteredPeers.value.length > 0) {
+    selectedPeerId.value = filteredPeers.value[0].id
   }
 
   if (selectedPeerId.value > 0) {
     await loadLiveDiff(selectedPeerId.value)
+  }
+}
+
+async function onCustomerFilterChange() {
+  const list = filteredPeers.value
+  if (list.length > 0 && !list.some((p) => p.id === selectedPeerId.value)) {
+    selectedPeerId.value = list[0].id
+    await loadLiveDiff(selectedPeerId.value)
+  } else if (!list.length) {
+    selectedPeerId.value = 0
+    liveDiff.value = null
   }
 }
 
@@ -136,37 +161,62 @@ onMounted(loadInitial)
 </script>
 
 <template>
-  <div style="display: flex; flex-direction: column; gap: 18px">
-    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px">
+  <div class="page-stack">
+    <div class="page-header">
       <div>
-        <h2 style="margin: 0; font-size: 20px">Monaco 10K-Line Diff &amp; Manual Approval Console</h2>
-        <p style="margin: 4px 0 0; color: var(--text-muted); font-size: 13px">
-          Compare live Router <code>prefix-list</code> (left) against latest <code>bgpq4</code> IRR snapshot (right) with virtualized scrolling
+        <h2 class="page-title">Diff &amp; Manual Approval Console</h2>
+        <p class="page-subtitle">
+          Select customer and peer via dropdown to compare live Router <code>prefix-list</code> (left) against latest <code>bgpq4</code> IRR snapshot (right)
         </p>
       </div>
-      <div style="display: flex; gap: 8px; align-items: center">
+      <button class="btn btn-sm" @click="loadInitial">
+        <RefreshCw :size="14" />
+        <span>Refresh</span>
+      </button>
+    </div>
+
+    <!-- CUSTOMER + PEER DROPDOWN SELECTOR BAR -->
+    <div class="filter-bar">
+      <div class="filter-group">
+        <span class="filter-label">Customer:</span>
+        <select
+          v-model.number="selectedCustomerId"
+          class="select select-sm"
+          style="min-width: 220px; width: auto"
+          @change="onCustomerFilterChange"
+        >
+          <option :value="0">All Customers ({{ customers.length }})</option>
+          <option v-for="c in customers" :key="c.id" :value="c.id">
+            {{ c.customer_code }} — {{ c.customer_name }} (AS{{ c.asn }})
+          </option>
+        </select>
+      </div>
+
+      <div class="filter-group" style="flex: 1; min-width: 280px">
+        <span class="filter-label">Target Peer:</span>
         <select
           v-model.number="selectedPeerId"
-          class="select"
-          style="min-width: 300px"
+          class="select select-sm"
+          style="max-width: 480px"
           @change="loadLiveDiff(selectedPeerId)"
         >
           <option :value="0" disabled>-- Select Peer to Inspect Live Diff --</option>
-          <option v-for="p in peers" :key="p.id" :value="p.id">
-            {{ p.customer_code }} · {{ p.router_name }} · {{ p.prefix_list_name }} [{{ p.sync_status }}]
+          <option v-for="p in filteredPeers" :key="p.id" :value="p.id">
+            {{ p.customer_code }} &middot; {{ p.router_name || 'Template Only' }} &middot; {{ p.prefix_list_name }} [{{
+              p.sync_status
+            }}]
           </option>
         </select>
-        <button class="btn btn-sm" @click="loadInitial">
-          <RefreshCw :size="14" />
-          <span>Refresh</span>
-        </button>
       </div>
     </div>
 
     <!-- PENDING APPROVAL QUEUE -->
-    <div v-if="pendingTasks.length" class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px">
-        <strong>Pending Manual Approval Queue ({{ pendingTasks.length }})</strong>
+    <div v-if="filteredPendingTasks.length" class="card">
+      <div class="card-header-bar">
+        <div class="card-title-block">
+          <strong>Pending Manual Approval Queue ({{ filteredPendingTasks.length }})</strong>
+          <p>Click any ticket row to inspect its side-by-side prefix-list diff below</p>
+        </div>
         <button
           v-if="canWrite && selectedTaskIds.length"
           class="btn btn-success btn-sm"
@@ -178,57 +228,59 @@ onMounted(loadInitial)
         </button>
       </div>
 
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th style="width: 36px" />
-            <th>Ticket</th>
-            <th>Customer</th>
-            <th>Router</th>
-            <th>LSYS</th>
-            <th>Prefix-List</th>
-            <th>Line Delta</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr
-            v-for="t in pendingTasks"
-            :key="t.id"
-            style="cursor: pointer"
-            @click="loadLiveDiff(t.peer_id)"
-          >
-            <td @click.stop>
-              <input v-model="selectedTaskIds" type="checkbox" :value="t.id" />
-            </td>
-            <td class="mono">#{{ t.id }}</td>
-            <td><strong>{{ t.customer_code }}</strong></td>
-            <td class="mono">{{ t.router_name }}</td>
-            <td class="mono">{{ t.logical_system || 'Global' }}</td>
-            <td class="mono">{{ t.prefix_list_name }}</td>
-            <td class="mono">
-              <span style="color: var(--success)">+{{ t.added_count }}</span> /
-              <span style="color: var(--danger)">-{{ t.removed_count }}</span>
-            </td>
-            <td @click.stop>
-              <div style="display: flex; gap: 6px">
-                <button
-                  v-if="canWrite"
-                  class="btn btn-success btn-sm"
-                  :disabled="pushing"
-                  @click="approveSingleTask(t.id)"
-                >
-                  <Check :size="13" />
-                  <span>Approve</span>
-                </button>
-                <button v-if="canWrite" class="btn btn-danger btn-sm" @click="rejectSingleTask(t.id)">
-                  <X :size="13" />
-                </button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="width: 36px" />
+              <th>Ticket</th>
+              <th>Customer</th>
+              <th>Router</th>
+              <th>LSYS</th>
+              <th>Prefix-List</th>
+              <th>Line Delta</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="t in filteredPendingTasks"
+              :key="t.id"
+              style="cursor: pointer"
+              @click="loadLiveDiff(t.peer_id)"
+            >
+              <td @click.stop>
+                <input v-model="selectedTaskIds" type="checkbox" :value="t.id" />
+              </td>
+              <td class="mono">#{{ t.id }}</td>
+              <td><strong>{{ t.customer_code }}</strong></td>
+              <td class="mono">{{ t.router_name }}</td>
+              <td class="mono">{{ t.logical_system || 'Global' }}</td>
+              <td class="mono">{{ t.prefix_list_name }}</td>
+              <td class="mono">
+                <span style="color: var(--success)">+{{ t.added_count }}</span> /
+                <span style="color: var(--danger)">-{{ t.removed_count }}</span>
+              </td>
+              <td @click.stop>
+                <div style="display: flex; gap: 6px">
+                  <button
+                    v-if="canWrite"
+                    class="btn btn-success btn-sm"
+                    :disabled="pushing"
+                    @click="approveSingleTask(t.id)"
+                  >
+                    <Check :size="13" />
+                    <span>Approve</span>
+                  </button>
+                  <button v-if="canWrite" class="btn btn-danger btn-sm" @click="rejectSingleTask(t.id)">
+                    <X :size="13" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- DIFF EDITOR PANEL -->
@@ -275,7 +327,7 @@ onMounted(loadInitial)
             <span>Approve Ticket #{{ liveDiff.pending_task_id }} &amp; Push</span>
           </button>
           <button
-            v-else-if="canWrite && liveDiff.irr_prefix_count > 0 && liveDiff.has_changes"
+            v-else-if="canWrite && liveDiff.irr_prefix_count > 0 && liveDiff.has_changes && liveDiff.peer?.router_id"
             class="btn btn-primary btn-sm"
             :disabled="pushing"
             @click="pushPeerDirectly"
@@ -289,12 +341,16 @@ onMounted(loadInitial)
       <MonacoDiffViewer
         :original-text="leftContent"
         :modified-text="rightContent"
-        :original-label="`Router Live (${liveDiff.router_prefix_count} prefixes · ${liveDiff.peer?.router_name})`"
+        :original-label="`Router Live (${liveDiff.router_prefix_count} prefixes · ${liveDiff.peer?.router_name || 'Template Only'})`"
         :modified-label="`bgpq4 Latest (${liveDiff.irr_prefix_count} prefixes · ${liveDiff.irr_fetch_status || 'n/a'})`"
         :side-by-side="sideBySide"
         :collapse-unchanged="collapseUnchanged"
         height="560px"
       />
+    </div>
+
+    <div v-else class="card empty-cell">
+      Select a customer and BGP peer from the dropdown bar above to inspect live <code>prefix-list</code> diffs.
     </div>
   </div>
 </template>

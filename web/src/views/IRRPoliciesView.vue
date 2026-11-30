@@ -1,0 +1,682 @@
+<!-- // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com> -->
+<script setup lang="ts">
+// Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+
+import { computed, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { Globe, History, RefreshCw, Sliders, X } from 'lucide-vue-next'
+import MonacoDiffViewer from '../components/MonacoDiffViewer.vue'
+import { apiRequest } from '../api/client'
+import { useAuth } from '../composables/useAuth'
+import { useToast } from '../composables/useToast'
+
+const route = useRoute()
+const router = useRouter()
+const { canWrite } = useAuth()
+const { notify } = useToast()
+
+const customers = ref<any[]>([])
+const filterCustomerId = ref<number>(0)
+const searchKeyword = ref('')
+const busyCustId = ref<number | null>(null)
+const globalMaxMaskV4 = ref<number>(24)
+const globalMaxMaskV6 = ref<number>(48)
+
+// IRR Policy Modal (Select Customer via Dropdown)
+const showPolicyModal = ref(false)
+const policyCustomerId = ref<number>(0)
+const policyForm = ref({
+  as_set_v4: '',
+  as_set_v6: '',
+  irr_server: '',
+  aggregate_enabled: true,
+  max_mask_v4: '' as string | number,
+  max_mask_v6: '' as string | number,
+  max_prefixes_v4: 2000,
+  max_prefixes_v6: 2000,
+  drop_guard_pct: 80,
+  extra_v4_lines: '',
+  extra_v6_lines: '',
+})
+
+// IRR History & Diff Modal
+const showHistoryModal = ref(false)
+const selectedCustomer = ref<any>(null)
+const historyAF = ref<4 | 6>(4)
+const revisions = ref<any[]>([])
+const fromVer = ref<number>(0)
+const toVer = ref<number>(0)
+const diffResult = ref<any>(null)
+
+const filteredCustomers = computed(() => {
+  const kw = searchKeyword.value.trim().toLowerCase()
+  return customers.value.filter((c) => {
+    if (filterCustomerId.value > 0 && c.id !== filterCustomerId.value) return false
+    if (kw) {
+      const hay = `${c.customer_code} ${c.customer_name} AS${c.asn} ${c.as_set_v4 || ''} ${c.as_set_v6 || ''} ${c.irr_server || ''}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
+})
+
+const selectedPolicyCustomer = computed(() => customers.value.find((c) => c.id === policyCustomerId.value) || null)
+
+async function loadData() {
+  const [custs, st] = await Promise.all([
+    apiRequest<any[]>('/customers'),
+    apiRequest<{ settings: any[] }>('/settings'),
+  ])
+  customers.value = custs || []
+  const m4 = Number((st?.settings || []).find((x: any) => x.setting_key === 'irr_max_mask_v4')?.setting_value)
+  const m6 = Number((st?.settings || []).find((x: any) => x.setting_key === 'irr_max_mask_v6')?.setting_value)
+  globalMaxMaskV4.value = m4 >= 1 && m4 <= 32 ? m4 : 24
+  globalMaxMaskV6.value = m6 >= 1 && m6 <= 128 ? m6 : 48
+
+  const qCustId = Number(route.query.customer_id || 0)
+  if (qCustId > 0 && customers.value.some((c) => c.id === qCustId)) {
+    filterCustomerId.value = qCustId
+  }
+}
+
+function parseLinesJSON(raw: string): string {
+  try {
+    const arr = JSON.parse(raw || '[]')
+    return Array.isArray(arr) ? arr.join('\n') : ''
+  } catch {
+    return ''
+  }
+}
+
+function populatePolicyForm(c: any) {
+  if (!c) return
+  policyForm.value = {
+    as_set_v4: c.as_set_v4 || '',
+    as_set_v6: c.as_set_v6 || '',
+    irr_server: c.irr_server || '',
+    aggregate_enabled: Boolean(c.aggregate_enabled),
+    max_mask_v4: c.max_mask_v4 && c.max_mask_v4 > 0 ? c.max_mask_v4 : '',
+    max_mask_v6: c.max_mask_v6 && c.max_mask_v6 > 0 ? c.max_mask_v6 : '',
+    max_prefixes_v4: c.max_prefixes_v4 || 2000,
+    max_prefixes_v6: c.max_prefixes_v6 || 2000,
+    drop_guard_pct: c.drop_guard_pct || 80,
+    extra_v4_lines: parseLinesJSON(c.extra_prefixes_v4_json),
+    extra_v6_lines: parseLinesJSON(c.extra_prefixes_v6_json),
+  }
+}
+
+function openPolicyModal(cust?: any) {
+  const target = cust || customers.value.find((c) => c.id === filterCustomerId.value) || customers.value[0]
+  if (!target) {
+    notify('Create a customer in the Customers module first.', 'info')
+    router.push('/customers')
+    return
+  }
+  policyCustomerId.value = target.id
+  populatePolicyForm(target)
+  showPolicyModal.value = true
+}
+
+function onPolicyCustomerChange() {
+  const c = customers.value.find((item) => item.id === policyCustomerId.value)
+  if (c) populatePolicyForm(c)
+}
+
+async function saveIRRPolicy() {
+  const target = selectedPolicyCustomer.value
+  if (!target) {
+    notify('Select a customer from the dropdown.', 'error')
+    return
+  }
+
+  const splitLines = (s: string) =>
+    s
+      .split(/\r?\n|,/)
+      .map((x) => x.trim())
+      .filter(Boolean)
+
+  const parsedMaskV4 = Number(policyForm.value.max_mask_v4)
+  const parsedMaskV6 = Number(policyForm.value.max_mask_v6)
+
+  const payload = {
+    customer_code: target.customer_code,
+    customer_name: target.customer_name,
+    asn: target.asn,
+    asn_v6: target.asn_v6 || 0,
+    remark: target.remark || '',
+    enabled: target.enabled,
+    as_set_v4: policyForm.value.as_set_v4.trim(),
+    as_set_v6: policyForm.value.as_set_v6.trim(),
+    irr_server: policyForm.value.irr_server.trim(),
+    aggregate_enabled: policyForm.value.aggregate_enabled,
+    max_mask_v4: Number.isFinite(parsedMaskV4) && parsedMaskV4 > 0 ? parsedMaskV4 : 0,
+    max_mask_v6: Number.isFinite(parsedMaskV6) && parsedMaskV6 > 0 ? parsedMaskV6 : 0,
+    max_prefixes_v4: Number(policyForm.value.max_prefixes_v4),
+    max_prefixes_v6: Number(policyForm.value.max_prefixes_v6),
+    drop_guard_pct: Number(policyForm.value.drop_guard_pct),
+    extra_prefixes_v4_json: JSON.stringify(splitLines(policyForm.value.extra_v4_lines)),
+    extra_prefixes_v6_json: JSON.stringify(splitLines(policyForm.value.extra_v6_lines)),
+  }
+
+  try {
+    await apiRequest(`/customers/${target.id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+    notify(`IRR policy saved for ${target.customer_code}.`, 'success')
+    showPolicyModal.value = false
+    await loadData()
+  } catch (err: any) {
+    notify(err.message, 'error')
+  }
+}
+
+async function refreshIRR(c: any) {
+  busyCustId.value = c.id
+  try {
+    const res = await apiRequest<{ outcomes: any[] }>(`/customers/${c.id}/refresh-irr`, { method: 'POST' })
+    const summary = (res.outcomes || [])
+      .map((o) => `IPv${o.AddressFamily}: ${o.PrefixCount} pfxs (${o.Status})`)
+      .join(' | ')
+    notify(`${c.customer_code} bgpq4 refreshed — ${summary}`, 'success')
+    await loadData()
+  } catch (err: any) {
+    notify(err.message, 'error')
+  } finally {
+    busyCustId.value = null
+  }
+}
+
+async function openHistory(c: any, af: 4 | 6 = 4) {
+  selectedCustomer.value = c
+  historyAF.value = af
+  showHistoryModal.value = true
+  await loadCustomerRevisions()
+}
+
+async function loadCustomerRevisions() {
+  if (!selectedCustomer.value) return
+  revisions.value =
+    (await apiRequest<any[]>(`/customers/${selectedCustomer.value.id}/irr-revisions?af=${historyAF.value}`)) || []
+  diffResult.value = null
+  if (revisions.value.length >= 2) {
+    toVer.value = revisions.value[0].version_no
+    fromVer.value = revisions.value[1].version_no
+    await compareRevisions()
+  } else if (revisions.value.length === 1) {
+    toVer.value = revisions.value[0].version_no
+    fromVer.value = revisions.value[0].version_no
+    await compareRevisions()
+  }
+}
+
+async function compareRevisions() {
+  if (!selectedCustomer.value || !fromVer.value || !toVer.value) return
+  diffResult.value = await apiRequest(
+    `/customers/${selectedCustomer.value.id}/irr-diff?af=${historyAF.value}&from=v${fromVer.value}&to=v${toVer.value}`
+  )
+}
+
+function getSnap(c: any, af: number) {
+  return (c.snapshots || []).find((s: any) => s.address_family === af)
+}
+
+function resolveCustomerTarget(c: any, af: 4 | 6): string {
+  const v4Set = (c.as_set_v4 || '').trim()
+  const v6Set = (c.as_set_v6 || '').trim()
+  if (af === 6) {
+    if (v6Set) return v6Set
+    if (c.asn_v6 && c.asn_v6 > 0 && c.asn_v6 !== c.asn) return `AS${c.asn_v6}`
+    if (v4Set) return v4Set
+    return `AS${c.asn_v6 && c.asn_v6 > 0 ? c.asn_v6 : c.asn}`
+  }
+  return v4Set || `AS${c.asn}`
+}
+
+onMounted(loadData)
+</script>
+
+<template>
+  <div class="page-stack">
+    <div class="page-header">
+      <div>
+        <h2 class="page-title">IRR Policies &amp; Prefix-List Snapshots</h2>
+        <p class="page-subtitle">
+          Select an onboarded customer via dropdown to configure <code>AS-SET</code> objects, IRRd <code>-h</code> overrides, <code>-m</code> mask limits, safety ceilings, and query live <code>bgpq4</code> Dual-Stack snapshots
+        </p>
+      </div>
+      <button v-if="canWrite" class="btn btn-primary" @click="openPolicyModal()">
+        <Sliders :size="15" />
+        <span>Configure Customer IRR Policy</span>
+      </button>
+    </div>
+
+    <div class="filter-bar">
+      <div class="filter-group">
+        <span class="filter-label">Customer:</span>
+        <select v-model.number="filterCustomerId" class="select select-sm" style="min-width: 240px; width: auto">
+          <option :value="0">All Customers ({{ customers.length }})</option>
+          <option v-for="c in customers" :key="c.id" :value="c.id">
+            {{ c.customer_code }} — {{ c.customer_name }} (AS{{ c.asn }})
+          </option>
+        </select>
+      </div>
+      <input
+        v-model="searchKeyword"
+        class="input input-sm"
+        style="max-width: 260px"
+        placeholder="Filter AS-SET, IRRd host..."
+      />
+      <button class="btn btn-sm" @click="loadData">
+        <RefreshCw :size="13" />
+        <span>Refresh</span>
+      </button>
+    </div>
+
+    <div class="card">
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Customer</th>
+              <th>IRR Query Target (v4 &amp; v6)</th>
+              <th>Latest IPv4 (`bgpq4 -4`)</th>
+              <th>Latest IPv6 (`bgpq4 -6`)</th>
+              <th>Mask &amp; Safety Guardrails</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!filteredCustomers.length">
+              <td colspan="6" class="empty-cell">
+                No customers match your selection. Register customers in the
+                <a href="/customers" @click.prevent="router.push('/customers')">Customers</a> directory first.
+              </td>
+            </tr>
+            <tr v-for="c in filteredCustomers" :key="c.id">
+              <td>
+                <strong class="mono">{{ c.customer_code }}</strong>
+                <div class="mono" style="font-size: 11.5px; color: var(--text-muted)">
+                  {{ c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} · v6 AS${c.asn_v6}` : `AS${c.asn}` }}
+                </div>
+              </td>
+              <td class="mono">
+                <template v-if="resolveCustomerTarget(c, 4) === resolveCustomerTarget(c, 6)">
+                  <span>{{ resolveCustomerTarget(c, 4) }}</span>
+                  <span class="badge badge-neutral" style="margin-left: 6px">Shared v4+v6</span>
+                </template>
+                <template v-else>
+                  <div>v4: {{ resolveCustomerTarget(c, 4) }}</div>
+                  <div style="font-size: 11.5px; color: var(--text-muted)">v6: {{ resolveCustomerTarget(c, 6) }}</div>
+                </template>
+                <span v-if="c.aggregate_enabled" class="badge badge-info" style="margin-left: 6px">-A</span>
+                <span
+                  v-if="c.irr_server"
+                  class="badge badge-info mono"
+                  style="margin-left: 6px"
+                  title="Custom IRRd Server (-h Override)"
+                >
+                  @{{ c.irr_server }}
+                </span>
+              </td>
+              <td>
+                <template v-if="getSnap(c, 4)">
+                  <template
+                    v-if="getSnap(c, 4).latest_version_no === 0 && getSnap(c, 4).fetch_status === 'empty_blocked'"
+                  >
+                    <span style="color: var(--text-muted)">0 prefixes</span>
+                    <span class="badge badge-neutral" style="margin-left: 6px">no v4 routes</span>
+                  </template>
+                  <template v-else>
+                    <strong>{{ getSnap(c, 4).prefix_count }}</strong> pfxs (v{{ getSnap(c, 4).latest_version_no }})
+                    <span
+                      class="badge"
+                      style="margin-left: 6px"
+                      :class="getSnap(c, 4).fetch_status === 'ok' ? 'badge-success' : 'badge-warning'"
+                    >
+                      {{ getSnap(c, 4).fetch_status }}
+                    </span>
+                  </template>
+                </template>
+                <span v-else style="color: var(--text-muted)">Not queried yet</span>
+              </td>
+              <td>
+                <template v-if="getSnap(c, 6)">
+                  <template
+                    v-if="getSnap(c, 6).latest_version_no === 0 && getSnap(c, 6).fetch_status === 'empty_blocked'"
+                  >
+                    <span style="color: var(--text-muted)">0 prefixes</span>
+                    <span class="badge badge-neutral" style="margin-left: 6px">no v6 routes</span>
+                  </template>
+                  <template v-else>
+                    <strong>{{ getSnap(c, 6).prefix_count }}</strong> pfxs (v{{ getSnap(c, 6).latest_version_no }})
+                    <span
+                      class="badge"
+                      style="margin-left: 6px"
+                      :class="getSnap(c, 6).fetch_status === 'ok' ? 'badge-success' : 'badge-warning'"
+                    >
+                      {{ getSnap(c, 6).fetch_status }}
+                    </span>
+                  </template>
+                </template>
+                <span v-else style="color: var(--text-muted)">Not queried yet</span>
+              </td>
+              <td class="mono" style="font-size: 12px">
+                <div>v4 Max: {{ c.max_prefixes_v4 }} &middot; v6 Max: {{ c.max_prefixes_v6 }}</div>
+                <div style="color: var(--text-muted)">
+                  -m: /{{ c.max_mask_v4 || globalMaxMaskV4 }} &amp; /{{ c.max_mask_v6 || globalMaxMaskV6 }} &middot; Drop:
+                  {{ c.drop_guard_pct }}%
+                </div>
+              </td>
+              <td>
+                <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                  <button
+                    v-if="canWrite"
+                    class="btn btn-sm"
+                    :disabled="busyCustId === c.id"
+                    @click="refreshIRR(c)"
+                  >
+                    <RefreshCw :size="13" />
+                    <span>{{ busyCustId === c.id ? 'Querying...' : 'Query v4+v6' }}</span>
+                  </button>
+                  <button class="btn btn-sm" title="IPv4 bgpq4 Revisions" @click="openHistory(c, 4)">
+                    <History :size="13" />
+                    <span>v4 Rev</span>
+                  </button>
+                  <button class="btn btn-sm" title="IPv6 bgpq4 Revisions" @click="openHistory(c, 6)">
+                    <History :size="13" />
+                    <span>v6 Rev</span>
+                  </button>
+                  <button v-if="canWrite" class="btn btn-sm" @click="openPolicyModal(c)">
+                    <Sliders :size="13" />
+                    <span>IRR Policy</span>
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- MODAL: CONFIGURE CUSTOMER IRR POLICY (CUSTOMER DROPDOWN) -->
+    <div v-if="showPolicyModal" class="modal-backdrop" @click.self="showPolicyModal = false">
+      <div class="modal-panel modal-lg">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <div class="modal-icon">
+              <Globe :size="18" />
+            </div>
+            <div>
+              <h3 class="modal-title">Configure Customer IRR (`bgpq4`) Policy</h3>
+              <p class="modal-subtitle">
+                Select an existing customer from the dropdown and configure AS-SET resolution, mask bounds, and prefix ceilings
+              </p>
+            </div>
+          </div>
+          <button type="button" class="btn btn-icon" title="Close" @click="showPolicyModal = false">
+            <X :size="15" />
+          </button>
+        </div>
+
+        <form @submit.prevent="saveIRRPolicy">
+          <div class="modal-body">
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">1. Customer &amp; IRR Objects</span>
+                <span class="form-section-desc">Bind policy to an onboarded customer</span>
+              </div>
+
+              <div class="form-field">
+                <label>
+                  <span>Select Customer <span class="req">*</span></span>
+                  <button
+                    type="button"
+                    class="label-link"
+                    @click="showPolicyModal = false; router.push('/customers')"
+                  >
+                    + Manage Customers
+                  </button>
+                </label>
+                <select v-model.number="policyCustomerId" class="select" required @change="onPolicyCustomerChange">
+                  <option v-for="c in customers" :key="c.id" :value="c.id">
+                    {{ c.customer_code }} — {{ c.customer_name }} ({{
+                      c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`
+                    }})
+                  </option>
+                </select>
+                <span class="field-hint">
+                  Switching customer loads that customer's saved IRR configuration automatically.
+                </span>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label><span>IPv4 AS-SET Object</span></label>
+                  <input
+                    v-model="policyForm.as_set_v4"
+                    class="input mono"
+                    placeholder="e.g. AS-EXAMPLE or RIR::AS-EXAMPLE"
+                  />
+                  <span class="field-hint">
+                    Leave blank to query origin <code>AS{{ selectedPolicyCustomer?.asn || '65001' }}</code> directly.
+                  </span>
+                </div>
+                <div class="form-field">
+                  <label>
+                    <span>IPv6 AS-SET Object</span>
+                    <button
+                      v-if="policyForm.as_set_v4"
+                      type="button"
+                      class="label-link"
+                      @click="policyForm.as_set_v6 = policyForm.as_set_v4"
+                    >
+                      Copy IPv4 AS-SET
+                    </button>
+                  </label>
+                  <input
+                    v-model="policyForm.as_set_v6"
+                    class="input mono"
+                    placeholder="Shared AS-SET, separate v6 AS-SET, or blank"
+                  />
+                  <span class="field-hint">Leave blank to reuse IPv4 AS-SET or query customer IPv6 ASN.</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">2. IRRd Server &amp; Mask Length Policy</span>
+                <span class="form-section-desc">Per-customer overrides for <code>bgpq4 -h</code>, <code>-m</code>, and <code>-A</code></span>
+              </div>
+
+              <div class="form-row-3">
+                <div class="form-field">
+                  <label><span>Custom IRRd Server (`-h`)</span></label>
+                  <input
+                    v-model="policyForm.irr_server"
+                    class="input mono"
+                    placeholder="e.g. 10.20.1.50:43"
+                  />
+                  <span class="field-hint">Blank inherits global IRRd server setting.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>IPv4 Max Mask (`-4 -m`)</span></label>
+                  <input
+                    v-model="policyForm.max_mask_v4"
+                    type="number"
+                    min="1"
+                    max="32"
+                    class="input mono"
+                    :placeholder="`Global default (/${globalMaxMaskV4})`"
+                  />
+                  <span class="field-hint">Valid range 1–32; blank inherits global default.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>IPv6 Max Mask (`-6 -m`)</span></label>
+                  <input
+                    v-model="policyForm.max_mask_v6"
+                    type="number"
+                    min="1"
+                    max="128"
+                    class="input mono"
+                    :placeholder="`Global default (/${globalMaxMaskV6})`"
+                  />
+                  <span class="field-hint">Valid range 1–128; blank inherits global default.</span>
+                </div>
+              </div>
+
+              <label class="choice-card" :class="{ 'is-checked': policyForm.aggregate_enabled }">
+                <input v-model="policyForm.aggregate_enabled" type="checkbox" />
+                <span class="choice-card-body">
+                  <span class="choice-card-title">Enable Contiguous Subnet Aggregation (`bgpq4 -A`)</span>
+                  <span class="choice-card-sub">
+                    Coalesces adjacent customer subnets into minimal supernets to reduce router prefix-list TCAM usage.
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-head">
+                <span class="form-section-title">3. Safety Guardrails &amp; Static Extra Prefixes</span>
+                <span class="form-section-desc">Protect border routers against route leaks or IRR registry drops</span>
+              </div>
+
+              <div class="form-row-3">
+                <div class="form-field">
+                  <label><span>IPv4 Prefix Ceiling</span></label>
+                  <input v-model.number="policyForm.max_prefixes_v4" type="number" min="1" class="input mono" />
+                  <span class="field-hint">Supports 1K–15K+ routes per customer.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>IPv6 Prefix Ceiling</span></label>
+                  <input v-model.number="policyForm.max_prefixes_v6" type="number" min="1" class="input mono" />
+                  <span class="field-hint">Maximum resolved IPv6 prefixes allowed.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>Sudden Drop Guard (%)</span></label>
+                  <input v-model.number="policyForm.drop_guard_pct" type="number" min="1" max="100" class="input mono" />
+                  <span class="field-hint">Blocks push if prefix count drops by &ge; N%.</span>
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label><span>Static Extra IPv4 Prefixes</span></label>
+                  <textarea
+                    v-model="policyForm.extra_v4_lines"
+                    rows="3"
+                    class="textarea mono"
+                    placeholder="203.0.113.0/24"
+                  />
+                  <span class="field-hint">One IPv4 CIDR per line; merged with <code>bgpq4 -4</code> output.</span>
+                </div>
+                <div class="form-field">
+                  <label><span>Static Extra IPv6 Prefixes</span></label>
+                  <textarea
+                    v-model="policyForm.extra_v6_lines"
+                    rows="3"
+                    class="textarea mono"
+                    placeholder="2001:db8::/32"
+                  />
+                  <span class="field-hint">One IPv6 CIDR per line; merged with <code>bgpq4 -6</code> output.</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn" @click="showPolicyModal = false">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save IRR Policy</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- MODAL: IRR REVISION HISTORY & DIFF -->
+    <div v-if="showHistoryModal" class="modal-backdrop" @click.self="showHistoryModal = false">
+      <div class="modal-panel wide">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <div class="modal-icon">
+              <History :size="18" />
+            </div>
+            <div>
+              <h3 class="modal-title">
+                bgpq4 Revision History — {{ selectedCustomer?.customer_code }} (AS{{ selectedCustomer?.asn
+                }}{{
+                  selectedCustomer?.asn_v6 && selectedCustomer?.asn_v6 !== selectedCustomer?.asn
+                    ? ` / v6 AS${selectedCustomer.asn_v6}`
+                    : ''
+                }})
+              </h3>
+              <p class="modal-subtitle">Compare historical IRR prefix snapshots across IPv4 and IPv6 families</p>
+            </div>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center">
+            <div class="tabs">
+              <button
+                type="button"
+                class="tab-btn"
+                :class="{ active: historyAF === 4 }"
+                @click="historyAF = 4; loadCustomerRevisions()"
+              >
+                IPv4
+              </button>
+              <button
+                type="button"
+                class="tab-btn"
+                :class="{ active: historyAF === 6 }"
+                @click="historyAF = 6; loadCustomerRevisions()"
+              >
+                IPv6
+              </button>
+            </div>
+            <button type="button" class="btn btn-icon" title="Close" @click="showHistoryModal = false">
+              <X :size="15" />
+            </button>
+          </div>
+        </div>
+
+        <div class="modal-body">
+          <div v-if="!revisions.length" class="empty-cell">
+            No historical <code>bgpq4</code> revisions recorded for IPv{{ historyAF }} yet.
+          </div>
+          <template v-else>
+            <div class="filter-bar" style="padding: 10px 14px">
+              <div class="filter-group">
+                <span class="filter-label">From:</span>
+                <select v-model.number="fromVer" class="select select-sm" style="width: auto" @change="compareRevisions">
+                  <option v-for="r in revisions" :key="r.id" :value="r.version_no">
+                    v{{ r.version_no }} ({{ r.prefix_count }} pfxs &middot; {{ new Date(r.created_at).toLocaleString() }})
+                  </option>
+                </select>
+              </div>
+              <div class="filter-group">
+                <span class="filter-label">To:</span>
+                <select v-model.number="toVer" class="select select-sm" style="width: auto" @change="compareRevisions">
+                  <option v-for="r in revisions" :key="r.id" :value="r.version_no">
+                    v{{ r.version_no }} ({{ r.prefix_count }} pfxs &middot; +{{ r.added_count }}/-{{ r.removed_count }})
+                  </option>
+                </select>
+              </div>
+              <span v-if="diffResult" class="badge badge-info mono">
+                +{{ diffResult.added_count }} added / -{{ diffResult.removed_count }} removed
+              </span>
+            </div>
+
+            <MonacoDiffViewer
+              v-if="diffResult"
+              :original-text="diffResult.left_text || ''"
+              :modified-text="diffResult.right_text || ''"
+              :original-label="`bgpq4 Revision v${fromVer}`"
+              :modified-label="`bgpq4 Revision v${toVer}`"
+              height="450px"
+            />
+          </template>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
