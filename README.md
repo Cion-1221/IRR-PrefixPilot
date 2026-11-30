@@ -379,19 +379,20 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
      - **Password**: `Admin@2026`
    - Click the **Key icon** in the top navigation bar immediately to update the `admin` password, and optionally create `operator` / `viewer` accounts under **System & Logs → RBAC Users**.
 
-2. **Register Routers, Set Loopback Source IP & Populate Dictionaries (`Routers & Communities`)**
-   - If your routers' `lo0` firewall filters only permit connections from a specific server Loopback or Management IP, set **Default Source / Loopback IP** at the top of **Routers & Communities → Routers** (or override **Outbound Source / Loopback IP** per individual router).
-   - Go to **Add Border Router**, enter the router management IP, port `830`, username `irr-bot`, and paste the private key from `./irr_bot_ed25519` (encrypted in DB via AES-256-GCM; shred the temporary local key afterward: `shred -u ./irr_bot_ed25519*`).
+2. **Register Routers, Set Loopback Source IP & Populate Dictionaries (Left Sidebar: `Infrastructure & Dictionaries`)**
+   - In the left navigation bar, dedicated entries are provided directly for **Border Routers**, **Logical-Systems**, **Routing-Instances**, **BGP Communities**, and **Product Profiles**.
+   - If your routers' `lo0` firewall filters only permit connections from a specific server Loopback or Management IP, set **Default Source / Loopback IP** at the top of **Border Routers** (or override **Outbound Source / Loopback IP** per individual router).
+   - Click **Add Border Router**, enter the router management IP, port `830`, username `irr-bot`, and paste the SSH private key or password.
    - Click **Test** to verify SSH NETCONF connectivity (confirming the active Source IP).
-   - Click **Scan Dict** to automatically import existing `logical-systems`, `routing-instances`, and `policy-options community` entries from the router—or define your custom names manually under the **Logical-Systems**, **Routing-Instances**, **BGP Communities**, and **Product Profiles** tabs.
+   - Click **Scan Dict** to automatically import existing `logical-systems`, `routing-instances`, and `policy-options community` entries from the router—or define your custom entries directly under **Logical-Systems**, **Routing-Instances**, **BGP Communities**, and **Product Profiles** in the left sidebar.
    - Click **Collect** to snapshot all live `prefix-list` configurations currently on the router.
 
 3. **Configure IRRd Server (Optional) & Onboard Customers (`Customers & IRR`)**
    - If you run a self-hosted IRRd server (or prefer a specific IRRd endpoint), go to **System & Logs → Hot Settings & Cron**, enter **IRRd Server Address (`bgpq4 -h`)** (e.g. `10.20.1.50:43`), click **Test IRRd** to verify reachability, and save (leave blank to use default `rr.ntt.net:43`).
-   - Add each downstream customer: specify **IPv4 / Primary ASN** (plus optional separate **IPv6 ASN** if different), **IPv4 AS-SET** and **IPv6 AS-SET** (enter the same `AS-SET` in both if shared, separate `AS-SET`s, or leave blank to query `AS<ASN>` directly), optional per-customer IRRd override, and `Max Prefixes` ceilings, then click **Query v4+v6** to populate both IPv4 and IPv6 IRR snapshots concurrently.
+   - Add each downstream customer: specify **IPv4 / Primary ASN** (plus optional separate **IPv6 ASN** if different), **IPv4 AS-SET** and **IPv6 AS-SET** (enter the same `AS-SET` in both if shared, separate `AS-SET`s, or leave blank to query `AS<ASN>` directly), optional per-customer IRRd / `-m` overrides, and `Max Prefixes` ceilings, then click **Query v4+v6** to populate both IPv4 and IPv6 IRR snapshots concurrently.
 
-4. **Provision Peers & Execute Phased Cutover (`Peers & Config Vault`)**
-   - Launch **New Customer Peer Wizard**: select target Router(s), choose **IPv4 Only**, **IPv6 Only**, or **Dual-Stack (`IPv4 + IPv6`)**, pick `Logical-System` & `Routing-Instance` from the dropdowns, check desired inbound BGP Communities, preview/copy the hardened Junos turn-up `set` commands, and save.
+4. **Generate BGP Peer Templates & Execute Phased Prefix-List Cutover (`BGP Peer Templates`)**
+   - Launch **New BGP Peer Template**: select customer (and optional target Router(s)), choose **IPv4 Only**, **IPv6 Only**, or **Dual-Stack (`IPv4 + IPv6`)**, pick `Logical-System` & `Routing-Instance` from the dropdowns, check desired inbound BGP Communities, and render/copy/download/archive the hardened Junos `set` template on the Web UI (**creating or saving a BGP Peer template never pushes BGP session, interface, or policy configs to routers**).
    - **Recommended 3-Stage Live Cutover**:
      1. **Stage 1 (`observe_only`)**: Keep existing peers in `observe_only` first; review live diffs in **Diff & Approvals** without pushing any changes to routers.
      2. **Stage 2 (`manual_approve`)**: Switch verified peers to `manual_approve`; approve change tickets in the **Monaco Diff Console** to push atomic NETCONF updates.

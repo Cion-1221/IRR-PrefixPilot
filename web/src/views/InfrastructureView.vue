@@ -2,16 +2,41 @@
 <script setup lang="ts">
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
-import { computed, onMounted, ref } from 'vue'
-import { Plus, RefreshCw, Save, ScanSearch, Trash2, Wifi } from 'lucide-vue-next'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { Plus, RefreshCw, Save, ScanSearch, Shield, Trash2, Wifi } from 'lucide-vue-next'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
 
+const route = useRoute()
+const router = useRouter()
 const { canWrite, isAdmin } = useAuth()
 const { notify } = useToast()
 
-const activeTab = ref<'routers' | 'lsys' | 'vrs' | 'communities' | 'profiles'>('routers')
+type InfraTab = 'routers' | 'lsys' | 'vrs' | 'communities' | 'profiles'
+const tabRouteMap: Record<InfraTab, string> = {
+  routers: '/routers',
+  lsys: '/logical-systems',
+  vrs: '/routing-instances',
+  communities: '/communities',
+  profiles: '/product-profiles',
+}
+
+const activeTab = ref<InfraTab>((route.meta.tab as InfraTab) || 'routers')
+watch(
+  () => route.meta.tab,
+  (newTab) => {
+    if (newTab) activeTab.value = newTab as InfraTab
+  }
+)
+
+function switchTab(tab: InfraTab) {
+  activeTab.value = tab
+  if (route.path !== tabRouteMap[tab]) {
+    router.push(tabRouteMap[tab])
+  }
+}
 
 const routers = ref<any[]>([])
 const logicalSystems = ref<any[]>([])
@@ -539,19 +564,19 @@ onMounted(loadAll)
       </div>
 
       <div class="tabs" style="flex-wrap: wrap">
-        <button class="tab-btn" :class="{ active: activeTab === 'routers' }" @click="activeTab = 'routers'">
+        <button class="tab-btn" :class="{ active: activeTab === 'routers' }" @click="switchTab('routers')">
           Routers ({{ routers.length }})
         </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'lsys' }" @click="activeTab = 'lsys'">
+        <button class="tab-btn" :class="{ active: activeTab === 'lsys' }" @click="switchTab('lsys')">
           Logical-Systems ({{ logicalSystems.length }})
         </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'vrs' }" @click="activeTab = 'vrs'">
+        <button class="tab-btn" :class="{ active: activeTab === 'vrs' }" @click="switchTab('vrs')">
           Routing-Instances ({{ routingInstances.length }})
         </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'communities' }" @click="activeTab = 'communities'">
+        <button class="tab-btn" :class="{ active: activeTab === 'communities' }" @click="switchTab('communities')">
           BGP Communities ({{ communities.length }})
         </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'profiles' }" @click="activeTab = 'profiles'">
+        <button class="tab-btn" :class="{ active: activeTab === 'profiles' }" @click="switchTab('profiles')">
           Product Profiles ({{ profiles.length }})
         </button>
       </div>
@@ -919,11 +944,11 @@ onMounted(loadAll)
             <div class="form-grid">
               <div class="form-field">
                 <label>Router Hostname *</label>
-                <input v-model="routerForm.name" class="input mono" placeholder="e.g. EDGE-RTR-01.MX10K3" required />
+                <input v-model="routerForm.name" class="input mono" placeholder="e.g. edge-rtr-01" required />
               </div>
               <div class="form-field">
                 <label>Site / POP Code</label>
-                <input v-model="routerForm.site_code" class="input mono" placeholder="e.g. HKG1" />
+                <input v-model="routerForm.site_code" class="input mono" placeholder="e.g. POP1" />
               </div>
               <div class="form-field">
                 <label>Management IP / FQDN *</label>
@@ -1174,11 +1199,11 @@ onMounted(loadAll)
             <div class="form-grid">
               <div class="form-field">
                 <label>Junos Policy Community Name *</label>
-                <input v-model="commForm.policy_name" class="input mono" placeholder="e.g. COMM-NTT-ADVERT" required />
+                <input v-model="commForm.policy_name" class="input mono" placeholder="e.g. COMM-UPSTREAM-01" required />
               </div>
               <div class="form-field">
                 <label>Standard / Extended Value</label>
-                <input v-model="commForm.community_value" class="input mono" placeholder="e.g. 65000:2914" />
+                <input v-model="commForm.community_value" class="input mono" placeholder="e.g. 65000:100" />
               </div>
               <div class="form-field">
                 <label>Category</label>
@@ -1252,7 +1277,7 @@ onMounted(loadAll)
               </div>
               <div class="form-field">
                 <label>Interface DEST= Tag</label>
-                <input v-model="profileForm.dest_tag" class="input mono" placeholder="e.g. DIA" />
+                <input v-model="profileForm.dest_tag" class="input mono" placeholder="e.g. TRANSIT" />
               </div>
               <div class="form-field">
                 <label>Default RTBH Community</label>

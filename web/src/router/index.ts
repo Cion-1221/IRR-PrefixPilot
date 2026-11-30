@@ -26,7 +26,12 @@ export const router = createRouter({
       children: [
         { path: '', redirect: '/dashboard' },
         { path: 'dashboard', name: 'dashboard', component: DashboardView },
-        { path: 'infrastructure', name: 'infrastructure', component: InfrastructureView },
+        { path: 'infrastructure', redirect: '/routers' },
+        { path: 'routers', name: 'routers', component: InfrastructureView, meta: { tab: 'routers' } },
+        { path: 'logical-systems', name: 'logical-systems', component: InfrastructureView, meta: { tab: 'lsys' } },
+        { path: 'routing-instances', name: 'routing-instances', component: InfrastructureView, meta: { tab: 'vrs' } },
+        { path: 'communities', name: 'communities', component: InfrastructureView, meta: { tab: 'communities' } },
+        { path: 'product-profiles', name: 'product-profiles', component: InfrastructureView, meta: { tab: 'profiles' } },
         { path: 'customers', name: 'customers', component: CustomersView },
         { path: 'peers', name: 'peers', component: PeersView },
         { path: 'diff-console', name: 'diff-console', component: DiffApprovalView },

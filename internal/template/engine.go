@@ -18,7 +18,7 @@ type RenderInput struct {
 	LogicalSystem       string // "" for root/global
 	RoutingInstance     string // "" for main table
 	AddressFamily       int    // 4 or 6
-	DestTag             string // e.g., "CIA" or "DIA"
+	DestTag             string // e.g., "TRANSIT"
 	BGPGroupName        string
 	NeighborIP          string
 	LocalIPCIDR         string

@@ -297,8 +297,8 @@ func AssertDiffStrictlyPrefixListOnly(diffText string) error {
 		// Junos context headers look like:
 		// [edit policy-options]
 		// [edit policy-options prefix-list PL-C-VR-...]
-		// [edit logical-systems ASLINE policy-options]
-		// [edit logical-systems ASLINE policy-options prefix-list PL-C-LS-...]
+		// [edit logical-systems LS-CORE-01 policy-options]
+		// [edit logical-systems LS-CORE-01 policy-options prefix-list PL-C-LS-...]
 		if strings.HasPrefix(line, "[edit") && strings.HasSuffix(line, "]") {
 			ctxPath := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "[edit"), "]"))
 			if err := validateEditContextPath(ctxPath, &inPrefixListContext); err != nil {

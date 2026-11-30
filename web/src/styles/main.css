@@ -115,23 +115,33 @@ pre,
 }
 
 .sidebar-nav {
-  padding: 12px 10px;
+  padding: 10px 10px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   flex: 1;
+  overflow-y: auto;
+}
+
+.nav-section-label {
+  padding: 10px 12px 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #64748b;
 }
 
 .nav-item {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 8px 12px;
   border-radius: 8px;
   color: var(--text-sidebar);
   text-decoration: none;
   font-weight: 500;
-  font-size: 13.5px;
+  font-size: 13px;
   transition: all 0.15s ease;
 }
 

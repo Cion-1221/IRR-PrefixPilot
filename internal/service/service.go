@@ -564,6 +564,9 @@ func (s *Service) CollectRouterPrefixLists(ctx context.Context, routerID uint64,
 }
 
 func (s *Service) recomputeSinglePeerStatus(ctx context.Context, p *model.Peer) {
+	if p.RouterID == 0 {
+		return
+	}
 	snap, _ := s.repo.GetIRRSnapshot(ctx, p.CustomerID, p.AddressFamily)
 	if snap == nil || snap.PrefixCount == 0 {
 		return

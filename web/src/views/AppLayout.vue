@@ -7,14 +7,18 @@ import { useRouter } from 'vue-router'
 import {
   Activity,
   Database,
+  FileCode2,
+  GitBranch,
   GitCompare,
   History,
   KeyRound,
+  Layers,
   LogOut,
-  Network,
   Play,
   Server,
   Settings,
+  Sliders,
+  Tags,
   Users,
 } from 'lucide-vue-next'
 import ThemeSwitcher from '../components/ThemeSwitcher.vue'
@@ -31,14 +35,34 @@ const showPwdModal = ref(false)
 const curPassword = ref('')
 const newPassword = ref('')
 
-const navLinks = [
-  { to: '/dashboard', label: 'Dashboard', icon: Activity },
-  { to: '/infrastructure', label: 'Routers & Communities', icon: Server },
-  { to: '/customers', label: 'Customers & IRR', icon: Users },
-  { to: '/peers', label: 'Peers & Config Vault', icon: Network },
-  { to: '/diff-console', label: 'Diff & Approvals', icon: GitCompare },
-  { to: '/router-history', label: 'Router Oxidized History', icon: History },
-  { to: '/system', label: 'System & Logs', icon: Settings },
+const navSections = [
+  {
+    title: 'Overview',
+    items: [{ to: '/dashboard', label: 'Dashboard', icon: Activity }],
+  },
+  {
+    title: 'Infrastructure & Dictionaries',
+    items: [
+      { to: '/routers', label: 'Border Routers', icon: Server },
+      { to: '/logical-systems', label: 'Logical-Systems', icon: Layers },
+      { to: '/routing-instances', label: 'Routing-Instances', icon: GitBranch },
+      { to: '/communities', label: 'BGP Communities', icon: Tags },
+      { to: '/product-profiles', label: 'Product Profiles', icon: Sliders },
+    ],
+  },
+  {
+    title: 'IRR & BGP Templates',
+    items: [
+      { to: '/customers', label: 'Customers & IRR', icon: Users },
+      { to: '/peers', label: 'BGP Peer Templates', icon: FileCode2 },
+      { to: '/diff-console', label: 'Diff & Approvals', icon: GitCompare },
+      { to: '/router-history', label: 'Router History', icon: History },
+    ],
+  },
+  {
+    title: 'Administration',
+    items: [{ to: '/system', label: 'System & Logs', icon: Settings }],
+  },
 ]
 
 async function triggerFullSync() {
@@ -89,10 +113,13 @@ function handleLogout() {
       </div>
 
       <nav class="sidebar-nav">
-        <router-link v-for="item in navLinks" :key="item.to" :to="item.to" class="nav-item">
-          <component :is="item.icon" :size="17" />
-          <span>{{ item.label }}</span>
-        </router-link>
+        <template v-for="sec in navSections" :key="sec.title">
+          <div class="nav-section-label">{{ sec.title }}</div>
+          <router-link v-for="item in sec.items" :key="item.to" :to="item.to" class="nav-item">
+            <component :is="item.icon" :size="16" />
+            <span>{{ item.label }}</span>
+          </router-link>
+        </template>
       </nav>
 
       <div style="padding: 14px 16px; border-top: 1px solid rgba(255, 255, 255, 0.08); font-size: 12px; color: #64748b">

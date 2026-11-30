@@ -519,6 +519,8 @@ func (r *Repository) enrichPeers(ctx context.Context, peers []model.Peer) ([]mod
 		if rt, ok := rtrMap[peers[i].RouterID]; ok {
 			peers[i].RouterName = rt.Name
 			peers[i].SiteCode = rt.SiteCode
+		} else if peers[i].RouterID == 0 {
+			peers[i].RouterName = "Template Only"
 		}
 	}
 	return peers, nil

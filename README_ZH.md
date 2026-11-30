@@ -381,19 +381,17 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
      - **初始密码**：`Admin@2026`
    - 登录后**立即点击右上角钥匙图标修改管理员密码**；如需分配团队账号，可在 **System & Logs → RBAC Users** 中创建 `operator`（日常开局与审批）或 `viewer`（只读查看）账号。
 
-2. **配置出向源 IP（Loopback IP）、录入路由器与建立字典库（`Routers & Communities`）**
-   - 若边界路由器 `lo0` 防火墙限制必须由服务器的特定 IP（如 Loopback IP）发起连接，可在 **Routers** 页面右上角直接填写保存全局 **Default Source / Loopback IP**（或在新增/编辑某台 Router 时单独填写 **Outbound Source / Loopback IP** 覆盖）。
-   - 进入 **Routers → Add Border Router**，填写路由器主机名、机房代号、管理 IP、端口 `830`、账号 `irr-bot`，并将 `./irr_bot_ed25519` 私钥全文粘贴保存（保存后私钥已加密入库，可在服务器执行 `shred -u ./irr_bot_ed25519*` 销毁本地临时密钥文件）。
-   - 点击该路由器的 **Test** 按钮确认通过指定源 IP 建立 SSH NETCONF 连通成功。
-   - 点击 **Scan Dict** 一键从路由器自动扫描导入现存的 `Logical-Systems`、`Routing-Instances` 与 `BGP Communities`（也可在上方对应标签页纯手工新增定义各业务场景下的自定义实例名与产品线预设 `Product Profiles`）。
-   - 点击 **Collect** 采集一次路由器上当前所有的实际 `prefix-list` 作为基准版本。
+2. **配置字典库与边界路由器（左侧导航栏：`Infrastructure & Dictionaries`）**
+   - 左侧导航栏直接提供 **Border Routers**、**Logical-Systems**、**Routing-Instances**、**BGP Communities** 与 **Product Profiles** 五个独立入口，点击对应菜单即可直接新增/管理自定义 `logical-systems`、`routing-instances`、BGP Community 及产品线预设模板。
+   - 若边界路由器 `lo0` 防火墙限制必须由服务器的特定 IP（如 Loopback IP）发起连接，可在 **Border Routers** 页面右上角填写保存全局 **Default Source / Loopback IP**（或在单台 Router 中单独填写 **Outbound Source / Loopback IP** 覆盖）。
+   - 进入 **Border Routers → Add Border Router**，填写管理 IP、端口 `830`、账号及密码或 SSH 私钥；点击 **Test** 验证连通性，点击 **Scan Dict** 亦可从现网路由器一键扫描导入存量实例与 Community，点击 **Collect** 采集现网基准 `prefix-list`。
 
 3. **配置自建 IRRd 地址（可选）并录入下游客户（`Customers & IRR`）**
    - 若使用内网自建 IRRd（或特定 IRRd 服务器），可在 **System & Logs → Hot Settings & Cron** 中填写 **IRRd Server Address (`bgpq4 -h`)**（如 `10.20.1.50:43`），点击 **Test IRRd** 一键验证连通与版本返回后保存（留空则默认查 `rr.ntt.net:43`）。
-   - 点击 **Add Customer** 录入客户简称、**IPv4 / 主 ASN**（若客户 IPv6 使用独立 ASN 则填在 **IPv6 ASN**；留空代表单 ASN 包含 `v4+v6`）、**IPv4 AS-SET** 与 **IPv6 AS-SET**（分开填不同值、填相同值共用，或留空直接按各自 ASN 查询；个别特殊客户也可单独覆盖 `-h` 地址）及最大前缀条数上限，点击 **Query v4+v6** 立即并发拉取生成 IPv4 与 IPv6 快照版本。
+   - 点击 **Add Customer** 录入客户简称、**IPv4 / 主 ASN**（若客户 IPv6 使用独立 ASN 则填在 **IPv6 ASN**；留空代表单 ASN 包含 `v4+v6`）、**IPv4 AS-SET** 与 **IPv6 AS-SET** 及最大前缀条数上限，点击 **Query v4+v6** 立即并发拉取生成 IPv4 与 IPv6 快照版本。
 
-4. **配置 Peer 绑定与三阶段零风险割接（`Peers & Config Vault`）**
-   - 点击 **New Customer Peer Wizard**：选择客户与目标 Router（双上联可一次勾选两台） $\rightarrow$ 选择单栈或 **Dual-Stack（一次同时开通 IPv4 + IPv6 两个 Peer）**，并从下拉框选择目标 `Logical-System` 与 `Routing-Instance` $\rightarrow$ 勾选需要附加的 BGP Communities $\rightarrow$ 预览并持久保存标准开局配置。
+4. **生成展示 BGP Peer 模板与三阶段前缀表同步（`BGP Peer Templates`）**
+   - 点击 **New BGP Peer Template**：选择客户（目标 Router 为可选项，未绑定路由器也可纯在网页端渲染生成模板） $\rightarrow$ 选择单栈或 **Dual-Stack（IPv4 + IPv6）** 及 `Logical-System` / `Routing-Instance` $\rightarrow$ 勾选 BGP Communities $\rightarrow$ 在第四步直接预览、一键复制或下载标准 Junos `set` 配置模板并归档（**创建与保存 BGP Peer 仅在网页端生成和归档配置模板，绝不会向路由器直接下发接口、策略或 BGP 会话配置**）。
    - **推荐现网三步平滑切换**：
      1. **第一阶段（纯观测 `observe_only`）**：存量客户首次录入统一设为 `observe_only`，在 **Diff & Approvals** 面板核对 `bgpq4` 结果与现网实际列表差异，全程零下发。
      2. **第二阶段（人工确认 `manual_approve`）**：核对无误后切为 `manual_approve`，每次前缀更新生成待确认工单，运维在 Monaco Diff 界面审核后点击 **Approve & Push** 原子下发。

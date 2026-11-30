@@ -36,9 +36,9 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 
 	runner := &mockRunner{
 		outputs: map[string]string{
-			"AS-ALLCLOUD": `{"ipp_prefixes":[{"prefix":"203.0.113.0/24","exact":true},{"prefix":"198.51.100.0/22","exact":true}]}`,
-			"AS-EMPTY":    `{"ipp_prefixes":[]}`,
-			"AS-HUGE":     `{"ipp_prefixes":[` + strings.Join(largeEntries, ",") + `]}`,
+			"AS-EXAMPLE": `{"ipp_prefixes":[{"prefix":"203.0.113.0/24","exact":true},{"prefix":"198.51.100.0/22","exact":true}]}`,
+			"AS-EMPTY":   `{"ipp_prefixes":[]}`,
+			"AS-HUGE":    `{"ipp_prefixes":[` + strings.Join(largeEntries, ",") + `]}`,
 		},
 	}
 	eng := NewEngine("/usr/bin/bgpq4", runner)
@@ -46,9 +46,9 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 	// 1. Normal lookup with custom self-hosted IRRd (-h 10.20.1.50:8043), custom -m 28, and NO -S flag
 	cust := &model.Customer{
 		ID:                  1,
-		CustomerCode:        "ALLCLOUD",
-		ASN:                 136038,
-		AsSetV4:             "AS-ALLCLOUD",
+		CustomerCode:        "CUST01",
+		ASN:                 64501,
+		AsSetV4:             "AS-EXAMPLE",
 		MaxMaskV4:           28,
 		MaxPrefixesV4:       100,
 		DropGuardPct:        80,
@@ -85,9 +85,9 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 	}
 
 	// 5. ResolveQueryTarget matrix: single ASN (v4+v6), separate v4/v6 ASNs, shared AS-SET, and separate AS-SETs
-	singleASNCust := &model.Customer{ASN: 136038}
-	if got4, got6 := ResolveQueryTarget(singleASNCust, 4), ResolveQueryTarget(singleASNCust, 6); got4 != "AS136038" || got6 != "AS136038" {
-		t.Fatalf("expected AS136038 for both v4 and v6 on single ASN, got %s / %s", got4, got6)
+	singleASNCust := &model.Customer{ASN: 64501}
+	if got4, got6 := ResolveQueryTarget(singleASNCust, 4), ResolveQueryTarget(singleASNCust, 6); got4 != "AS64501" || got6 != "AS64501" {
+		t.Fatalf("expected AS64501 for both v4 and v6 on single ASN, got %s / %s", got4, got6)
 	}
 
 	dualASNCust := &model.Customer{ASN: 65004, ASNV6: 65006}
@@ -100,7 +100,7 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 		t.Fatalf("expected AS-CUST-V4 / AS65006 when dual-ASN leaves AsSetV6 blank, got %s / %s", got4, got6)
 	}
 
-	sharedAsSetCust := &model.Customer{ASN: 136038, AsSetV4: "AS-SHARED", AsSetV6: "AS-SHARED"}
+	sharedAsSetCust := &model.Customer{ASN: 64501, AsSetV4: "AS-SHARED", AsSetV6: "AS-SHARED"}
 	if got4, got6 := ResolveQueryTarget(sharedAsSetCust, 4), ResolveQueryTarget(sharedAsSetCust, 6); got4 != "AS-SHARED" || got6 != "AS-SHARED" {
 		t.Fatalf("expected AS-SHARED for both v4 and v6 when identical AS-SET is entered, got %s / %s", got4, got6)
 	}

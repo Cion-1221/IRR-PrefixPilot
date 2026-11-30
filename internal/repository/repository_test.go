@@ -45,7 +45,7 @@ func TestRepositorySeedAndRevisionPruning(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		pfx := fmt.Sprintf("203.0.%d.0/24", i)
 		sha := fmt.Sprintf("sha-%d", i)
-		_, _, changed, err := repo.SaveValidIRRSnapshot(ctx, 1, 4, "AS136038", 1, pfx, sha, "ok", "", 3)
+		_, _, changed, err := repo.SaveValidIRRSnapshot(ctx, 1, 4, "AS64501", 1, pfx, sha, "ok", "", 3)
 		if err != nil || !changed {
 			t.Fatalf("SaveValidIRRSnapshot #%d: changed=%v err=%v", i, changed, err)
 		}

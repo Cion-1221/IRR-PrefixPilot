@@ -50,15 +50,15 @@ type fakeRouterDriver struct {
 func (f *fakeRouterDriver) Vendor() string { return "junos" }
 func (f *fakeRouterDriver) TestConnection(_ context.Context, spec routerdriver.ConnectionSpec) (string, error) {
 	f.lastSourceIP = spec.EffectiveSourceIP
-	return "Connected MX10003 from " + spec.EffectiveSourceIP, nil
+	return "Connected Junos Router from " + spec.EffectiveSourceIP, nil
 }
 func (f *fakeRouterDriver) DiscoverMetadata(_ context.Context, spec routerdriver.ConnectionSpec) (*routerdriver.DiscoveredMetadata, error) {
 	f.lastSourceIP = spec.EffectiveSourceIP
 	return &routerdriver.DiscoveredMetadata{
-		LogicalSystems:   []string{"ASLINE"},
-		RoutingInstances: []string{"AS18013-DIA"},
+		LogicalSystems:   []string{"LS-CORE-01"},
+		RoutingInstances: []string{"VR-PUBLIC-01"},
 		Communities: []routerdriver.DiscoveredCommunity{
-			{PolicyName: "COMM-TEST-ADVERT", CommunityValue: "18013:9999"},
+			{PolicyName: "COMM-TEST-ADVERT", CommunityValue: "65000:9999"},
 		},
 	}, nil
 }
@@ -98,7 +98,7 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 	irrEng := irr.NewEngine("bgpq4", fakeIRRRunner{})
 	fakeDrv := &fakeRouterDriver{
 		lists: []routerdriver.CollectedPrefixList{
-			{LogicalSystem: "ASLINE", PrefixListName: "PL-C-LS-ASLINE-ALLCLOUD-AS136038", RawPrefixes: []string{"0.0.0.0/0"}},
+			{LogicalSystem: "LS-CORE-01", PrefixListName: "PL-C-LS-LS-CORE-01-CUST01-AS64501", RawPrefixes: []string{"0.0.0.0/0"}},
 		},
 	}
 
@@ -141,15 +141,15 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 
 	// 2. Create Router with explicit Loopback Source IP (10.255.255.10/32 -> normalized to 10.255.255.10)
 	rtrResp := doReq(http.MethodPost, "/api/v1/routers", loginData.Token, map[string]any{
-		"name":           "HKG4.1DHD1.D1.R10.MX10K3",
-		"site_code":      "HKG4",
-		"ipt_summary":    "NTT / PCCWG / CMI / CTGNET",
+		"name":           "edge-rtr-01",
+		"site_code":      "POP1",
+		"ipt_summary":    "TRANSIT-A / TRANSIT-B",
 		"host":           "10.255.0.10",
 		"source_ip":      "10.255.255.10/32",
 		"username":       "irr-bot",
 		"auth_type":      "password",
 		"credential":     "secret-pass",
-		"available_lsys": []string{"ASLINE"},
+		"available_lsys": []string{"LS-CORE-01"},
 	})
 	if rtrResp.Code != http.StatusCreated || !bytes.Contains(rtrResp.Body.Bytes(), []byte(`"source_ip":"10.255.255.10"`)) {
 		t.Fatalf("create router failed (%d): %s", rtrResp.Code, rtrResp.Body.String())
@@ -162,7 +162,7 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 
 	// 2b. Define custom Logical-System, Routing-Instance, and BGP Community via Web APIs
 	lsResp := doReq(http.MethodPost, "/api/v1/logical-systems", loginData.Token, map[string]any{
-		"name":        "ASLINE",
+		"name":        "LS-CORE-01",
 		"router_ids":  []uint64{1},
 		"description": "Custom Logical System defined in Web UI",
 	})
@@ -200,12 +200,12 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 	}
 
 	custResp := doReq(http.MethodPost, "/api/v1/customers", loginData.Token, map[string]any{
-		"customer_code": "ALLCLOUD",
-		"customer_name": "AllCloud Tech Ltd.",
-		"asn":           136038,
-		"asn_v6":        136039,
-		"as_set_v4":     "AS-ALLCLOUD",
-		"as_set_v6":     "AS-ALLCLOUD",
+		"customer_code": "CUST01",
+		"customer_name": "Example Customer Corp.",
+		"asn":           64501,
+		"asn_v6":        64502,
+		"as_set_v4":     "AS-EXAMPLE",
+		"as_set_v6":     "AS-EXAMPLE",
 		"max_mask_v4":   28,
 	})
 	if custResp.Code != http.StatusCreated {
@@ -216,14 +216,14 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 	peerResp := doReq(http.MethodPost, "/api/v1/peers", loginData.Token, map[string]any{
 		"customer_id":       1,
 		"router_ids":        []uint64{1},
-		"logical_system":    "ASLINE",
+		"logical_system":    "LS-CORE-01",
 		"dual_stack":        true,
-		"neighbor_ip":       "10.1.10.151",
-		"local_ip_cidr":     "10.1.10.150/31",
+		"neighbor_ip":       "192.0.2.2",
+		"local_ip_cidr":     "192.0.2.1/31",
 		"neighbor_ip_v6":    "2001:db8:ffff::2",
 		"local_ip_cidr_v6":  "2001:db8:ffff::1/127",
-		"interface_name":    "ae2",
-		"vlan_unit":         622,
+		"interface_name":    "ae0",
+		"vlan_unit":         100,
 		"community_ids":     []uint64{2, 3},
 		"sync_mode":         "manual_approve",
 		"refresh_irr_first": true,
@@ -231,11 +231,11 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 	if peerResp.Code != http.StatusCreated {
 		t.Fatalf("create peer failed (%d): %s", peerResp.Code, peerResp.Body.String())
 	}
-	if !bytes.Contains(peerResp.Body.Bytes(), []byte("PL-C-LS-ASLINE-ALLCLOUD-AS136039-V6")) {
-		t.Fatalf("expected dual-stack IPv6 peer PL-C-LS-ASLINE-ALLCLOUD-AS136039-V6 using asn_v6 in response: %s", peerResp.Body.String())
+	if !bytes.Contains(peerResp.Body.Bytes(), []byte("PL-C-LS-LS-CORE-01-CUST01-AS64502-V6")) {
+		t.Fatalf("expected dual-stack IPv6 peer PL-C-LS-LS-CORE-01-CUST01-AS64502-V6 using asn_v6 in response: %s", peerResp.Body.String())
 	}
 
-	// Verify customer list returns both IPv4 (af=4) and IPv6 (af=6) snapshots populated from unified AS-ALLCLOUD
+	// Verify customer list returns both IPv4 (af=4) and IPv6 (af=6) snapshots populated from shared AS-EXAMPLE
 	custListResp := doReq(http.MethodGet, "/api/v1/customers", loginData.Token, nil)
 	if custListResp.Code != http.StatusOK || !bytes.Contains(custListResp.Body.Bytes(), []byte(`"address_family":6`)) {
 		t.Fatalf("expected customer snapshots to include IPv6 from unified AS-SET, got: %s", custListResp.Body.String())
@@ -247,7 +247,7 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 	}
 
 	tasksResp := doReq(http.MethodGet, "/api/v1/tasks/pending", loginData.Token, nil)
-	if tasksResp.Code != http.StatusOK || !bytes.Contains(tasksResp.Body.Bytes(), []byte("PL-C-LS-ASLINE-ALLCLOUD-AS136038")) {
+	if tasksResp.Code != http.StatusOK || !bytes.Contains(tasksResp.Body.Bytes(), []byte("PL-C-LS-LS-CORE-01-CUST01-AS64501")) {
 		t.Fatalf("expected pending task, got (%d): %s", tasksResp.Code, tasksResp.Body.String())
 	}
 
@@ -264,5 +264,22 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 		if diffResp.Code != http.StatusOK || bytes.Contains(diffResp.Body.Bytes(), []byte(`"has_changes":true`)) {
 			t.Fatalf("expected zero live diff for peer %s after approval, got: %s", peerID, diffResp.Body.String())
 		}
+	}
+
+	// 7. Verify pure Web template-only BGP Peer creation (no router selected, never pushed to router)
+	tplPeerResp := doReq(http.MethodPost, "/api/v1/peers", loginData.Token, map[string]any{
+		"customer_id":      1,
+		"router_ids":       []uint64{},
+		"logical_system":   "LS-CORE-01",
+		"routing_instance": "VR-TRANSIT-CORE",
+		"address_family":   4,
+		"neighbor_ip":      "198.51.100.2",
+		"local_ip_cidr":    "198.51.100.1/31",
+		"interface_name":   "ae0",
+		"vlan_unit":        200,
+		"sync_mode":        "observe_only",
+	})
+	if tplPeerResp.Code != http.StatusCreated || !bytes.Contains(tplPeerResp.Body.Bytes(), []byte(`"router_name":"Template Only"`)) {
+		t.Fatalf("expected routerless template-only peer creation to succeed, got (%d): %s", tplPeerResp.Code, tplPeerResp.Body.String())
 	}
 }

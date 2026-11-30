@@ -23,7 +23,7 @@ const editingCustId = ref<number | null>(null)
 const custForm = ref({
   customer_code: '',
   customer_name: '',
-  asn: 136038,
+  asn: 65001,
   asn_v6: '' as string | number,
   as_set_v4: '',
   as_set_v6: '',
@@ -400,11 +400,11 @@ onMounted(loadCustomers)
             <div class="form-grid">
               <div class="form-field">
                 <label>Customer Short Code *</label>
-                <input v-model="custForm.customer_code" class="input mono" placeholder="ALLCLOUD" required />
+                <input v-model="custForm.customer_code" class="input mono" placeholder="e.g. CUST01" required />
               </div>
               <div class="form-field">
                 <label>Customer Full Name *</label>
-                <input v-model="custForm.customer_name" class="input" placeholder="AllCloud Network Ltd." required />
+                <input v-model="custForm.customer_name" class="input" placeholder="e.g. Example Corp." required />
               </div>
               <div class="form-field">
                 <label>IPv4 / Primary ASN * (Covers v4+v6 if IPv6 ASN is blank)</label>
@@ -422,7 +422,7 @@ onMounted(loadCustomers)
               </div>
               <div class="form-field">
                 <label>IPv4 AS-SET (Optional — blank queries AS&lt;IPv4 ASN&gt;)</label>
-                <input v-model="custForm.as_set_v4" class="input mono" placeholder="e.g. AS-ALLCLOUD or APNIC::AS-ALLCLOUD" />
+                <input v-model="custForm.as_set_v4" class="input mono" placeholder="e.g. AS-EXAMPLE or RIR::AS-EXAMPLE" />
               </div>
               <div class="form-field">
                 <label style="display: flex; justify-content: space-between; align-items: center; gap: 6px">

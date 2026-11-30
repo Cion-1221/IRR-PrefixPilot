@@ -431,15 +431,15 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 	}, nil
 }
 
-// CreatePeers provisions one or multiple BGP Peers (supporting multi-router & dual-stack IPv4+IPv6 selection)
-// and archives their full BGP configs.
+// CreatePeers renders and archives BGP Peer configuration templates (never pushed to routers directly;
+// target routers are optional when using Web-only template mode).
 func (s *Service) CreatePeers(ctx context.Context, req PeerSpecRequest) ([]model.Peer, error) {
 	targetRouters := req.RouterIDs
 	if len(targetRouters) == 0 && req.RouterID > 0 {
 		targetRouters = []uint64{req.RouterID}
 	}
 	if len(targetRouters) == 0 {
-		return nil, errors.New("at least one target router_id is required")
+		targetRouters = []uint64{0}
 	}
 
 	if req.DualStack {
@@ -512,11 +512,15 @@ func (s *Service) CreatePeers(ctx context.Context, req PeerSpecRequest) ([]model
 
 	var created []model.Peer
 	for _, rtrID := range targetRouters {
-		rtr, err := s.repo.GetRouter(ctx, rtrID)
-		if err != nil {
-			return nil, fmt.Errorf("router %d not found: %w", rtrID, err)
+		rtrName := "Junos-Template"
+		if rtrID > 0 {
+			rtr, err := s.repo.GetRouter(ctx, rtrID)
+			if err != nil {
+				return nil, fmt.Errorf("router %d not found: %w", rtrID, err)
+			}
+			rtrName = rtr.Name
 		}
-		preview, err := s.BuildPeerConfig(ctx, req, rtr.Name, "")
+		preview, err := s.BuildPeerConfig(ctx, req, rtrName, "")
 		if err != nil {
 			return nil, err
 		}
@@ -534,7 +538,7 @@ func (s *Service) CreatePeers(ctx context.Context, req PeerSpecRequest) ([]model
 
 		peer := model.Peer{
 			CustomerID:              req.CustomerID,
-			RouterID:                rtr.ID,
+			RouterID:                rtrID,
 			ProductProfileID:        req.ProductProfileID,
 			LogicalSystem:           strings.TrimSpace(req.LogicalSystem),
 			RoutingInstance:         strings.TrimSpace(req.RoutingInstance),
@@ -560,7 +564,9 @@ func (s *Service) CreatePeers(ctx context.Context, req PeerSpecRequest) ([]model
 		if err := s.repo.CreatePeer(ctx, &peer); err != nil {
 			return nil, err
 		}
-		s.recomputeSinglePeerStatus(ctx, &peer)
+		if rtrID > 0 {
+			s.recomputeSinglePeerStatus(ctx, &peer)
+		}
 		fullPeer, _ := s.repo.GetPeer(ctx, peer.ID)
 		if fullPeer != nil {
 			created = append(created, *fullPeer)
@@ -583,9 +589,13 @@ func (s *Service) UpdatePeer(ctx context.Context, peerID uint64, req PeerSpecReq
 	if req.CustomerID == 0 {
 		req.CustomerID = existing.CustomerID
 	}
-	rtr, err := s.repo.GetRouter(ctx, req.RouterID)
-	if err != nil {
-		return nil, err
+	rtrName := "Junos-Template"
+	if req.RouterID > 0 {
+		rtr, err := s.repo.GetRouter(ctx, req.RouterID)
+		if err != nil {
+			return nil, err
+		}
+		rtrName = rtr.Name
 	}
 
 	existingMD5 := ""
@@ -593,7 +603,7 @@ func (s *Service) UpdatePeer(ctx context.Context, peerID uint64, req PeerSpecReq
 		existingMD5, _ = s.cipher.Decrypt(existing.MD5KeyEncrypted)
 	}
 
-	preview, err := s.BuildPeerConfig(ctx, req, rtr.Name, existingMD5)
+	preview, err := s.BuildPeerConfig(ctx, req, rtrName, existingMD5)
 	if err != nil {
 		return nil, err
 	}
@@ -612,7 +622,7 @@ func (s *Service) UpdatePeer(ctx context.Context, peerID uint64, req PeerSpecReq
 		cfgText = req.CustomConfigText
 	}
 
-	existing.RouterID = rtr.ID
+	existing.RouterID = req.RouterID
 	existing.ProductProfileID = req.ProductProfileID
 	existing.LogicalSystem = strings.TrimSpace(req.LogicalSystem)
 	existing.RoutingInstance = strings.TrimSpace(req.RoutingInstance)

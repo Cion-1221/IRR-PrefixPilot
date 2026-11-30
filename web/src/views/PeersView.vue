@@ -53,7 +53,7 @@ const form = ref({
   local_ip_cidr: '',
   neighbor_ip_v6: '',
   local_ip_cidr_v6: '',
-  interface_name: 'ae2',
+  interface_name: 'ae0',
   vlan_unit: 0,
   prefix_list_name: '',
   prefix_list_name_v6: '',
@@ -234,7 +234,7 @@ function openNewPeerWizard() {
   sessionStackMode.value = 'v4'
   form.value = {
     customer_id: customers.value[0]?.id || 0,
-    router_ids: routers.value[0] ? [routers.value[0].id] : [],
+    router_ids: [],
     product_profile_id: null,
     logical_system: '',
     routing_instance: '',
@@ -247,7 +247,7 @@ function openNewPeerWizard() {
     local_ip_cidr: '',
     neighbor_ip_v6: '',
     local_ip_cidr_v6: '',
-    interface_name: 'ae2',
+    interface_name: 'ae0',
     vlan_unit: 0,
     prefix_list_name: '',
     prefix_list_name_v6: '',
@@ -274,7 +274,7 @@ function openEditPeer(p: any) {
   const savedComms = parseJSONArr(p.selected_communities_json)
   form.value = {
     customer_id: p.customer_id,
-    router_ids: [p.router_id],
+    router_ids: p.router_id ? [p.router_id] : [],
     product_profile_id: p.product_profile_id,
     logical_system: p.logical_system,
     routing_instance: p.routing_instance,
@@ -307,8 +307,8 @@ function openEditPeer(p: any) {
 }
 
 async function generatePreview() {
-  if (!form.value.customer_id || !form.value.router_ids.length) {
-    notify('Select a customer and at least one target router first.', 'error')
+  if (!form.value.customer_id) {
+    notify('Select a customer first.', 'error')
     return
   }
   previewLoading.value = true
@@ -317,7 +317,7 @@ async function generatePreview() {
       method: 'POST',
       body: JSON.stringify({
         ...form.value,
-        router_id: form.value.router_ids[0],
+        router_id: form.value.router_ids[0] || 0,
       }),
     })
     if (!form.value.bgp_prefix_limit && previewData.value?.recommended_prefix_limit) {
@@ -341,22 +341,34 @@ async function submitPeerWizard() {
         method: 'PUT',
         body: JSON.stringify({
           ...form.value,
-          router_id: form.value.router_ids[0],
+          router_id: form.value.router_ids[0] || 0,
         }),
       })
-      notify('BGP Peer updated and configuration re-archived.', 'success')
+      notify('BGP Peer template updated in Web Vault (not pushed to router).', 'success')
     } else {
       const res = await apiRequest<{ peers: any[] }>('/peers', {
         method: 'POST',
         body: JSON.stringify(form.value),
       })
-      notify(`Created ${res.peers.length} BGP Peer(s) with archived Junos turn-up config.`, 'success')
+      notify(`Saved ${res.peers.length} BGP Peer template(s) to Web Vault (not pushed to router).`, 'success')
     }
     showWizard.value = false
     await loadAll()
   } catch (err: any) {
     notify(err.message, 'error')
   }
+}
+
+function downloadPreviewConfig() {
+  const txt = previewData.value?.rendered_config_text || ''
+  const name = previewData.value?.naming?.bgp_group_name || 'bgp-peer-template'
+  const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${name}.junos.set.conf`
+  a.click()
+  URL.revokeObjectURL(url)
 }
 
 async function openVault(p: any, tab: 'config' | 'logs' = 'config') {
@@ -420,14 +432,14 @@ onMounted(loadAll)
   <div style="display: flex; flex-direction: column; gap: 18px">
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px">
       <div>
-        <h2 style="margin: 0; font-size: 20px">BGP Peers &amp; Turn-Up Configuration Vault</h2>
+        <h2 style="margin: 0; font-size: 20px">BGP Peer Templates &amp; Configuration Vault</h2>
         <p style="margin: 4px 0 0; color: var(--text-muted); font-size: 13px">
-          Select Web-defined Routers, Logical-Systems, Routing-Instances, and BGP Communities to provision and archive hardened Junos configs
+          Generate, preview, copy, and archive hardened Junos BGP Peer <code>set</code> templates on the Web UI — BGP Peer configurations are never pushed directly to routers
         </p>
       </div>
       <button v-if="canWrite" class="btn btn-primary btn-sm" @click="openNewPeerWizard">
         <Plus :size="14" />
-        <span>New Customer Peer Wizard</span>
+        <span>New BGP Peer Template</span>
       </button>
     </div>
 
@@ -501,8 +513,11 @@ onMounted(loadAll)
               <div class="mono" style="font-size: 11.5px; color: var(--text-muted)">AS{{ p.customer_asn }}</div>
             </td>
             <td class="mono">
-              <span v-if="p.site_code" class="badge badge-neutral" style="margin-right: 4px">{{ p.site_code }}</span>
-              {{ p.router_name }}
+              <template v-if="p.router_id">
+                <span v-if="p.site_code" class="badge badge-neutral" style="margin-right: 4px">{{ p.site_code }}</span>
+                {{ p.router_name }}
+              </template>
+              <span v-else class="badge badge-neutral">Template Only</span>
             </td>
             <td class="mono" style="font-size: 12px">
               <div>LS: {{ p.logical_system || 'Global' }}</div>
@@ -514,7 +529,10 @@ onMounted(loadAll)
             </td>
             <td class="mono" style="font-size: 12px">{{ p.prefix_list_name }}</td>
             <td><span class="badge badge-neutral">{{ p.sync_mode }}</span></td>
-            <td><span class="badge" :class="syncBadgeClass(p.sync_status)">{{ p.sync_status }}</span></td>
+            <td>
+              <span v-if="!p.router_id" class="badge badge-neutral">template_only</span>
+              <span v-else class="badge" :class="syncBadgeClass(p.sync_status)">{{ p.sync_status }}</span>
+            </td>
             <td>
               <div style="display: flex; gap: 6px; flex-wrap: wrap">
                 <button class="btn btn-sm" title="View Archived BGP Config & Logs" @click="openVault(p, 'config')">
@@ -591,11 +609,23 @@ onMounted(loadAll)
             </div>
 
             <div class="form-field">
-              <label>
-                Select Target Border Router(s) *
-                {{ !editingPeerId ? '(Multi-select supported for dual-router redundant provisioning)' : '' }}
+              <label style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+                <span>
+                  Select Target Border Router(s) (Optional — leave unchecked for Web-only template generation, or bind router(s) for future prefix-list sync)
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  style="padding: 2px 8px; font-size: 11.5px"
+                  @click="showWizard = false; router.push('/routers')"
+                >
+                  + Manage Routers
+                </button>
               </label>
-              <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px">
+              <div v-if="!routers.length" class="card" style="padding: 14px; font-size: 12.5px; color: var(--text-muted)">
+                No border routers registered yet — you can proceed directly to Step 2 to generate and save BGP Peer templates in the Web UI.
+              </div>
+              <div v-else style="display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px">
                 <label
                   v-for="r in routers"
                   :key="r.id"
@@ -627,7 +657,17 @@ onMounted(loadAll)
           <div v-if="wizardStep === 2" style="display: flex; flex-direction: column; gap: 14px">
             <div class="form-grid">
               <div class="form-field">
-                <label>Apply IPT Product Profile Preset (Optional Quick Fill)</label>
+                <label style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
+                  <span>Apply IPT Product Profile Preset (Optional Quick Fill)</span>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    style="padding: 1px 7px; font-size: 11px"
+                    @click="showWizard = false; router.push('/product-profiles')"
+                  >
+                    + Manage Profiles
+                  </button>
+                </label>
                 <select
                   :value="form.product_profile_id || ''"
                   class="select"
@@ -657,7 +697,17 @@ onMounted(loadAll)
                 </select>
               </div>
               <div class="form-field">
-                <label>Select Logical-System (Defined in Routers &amp; Communities)</label>
+                <label style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
+                  <span>Select Logical-System</span>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    style="padding: 1px 7px; font-size: 11px"
+                    @click="showWizard = false; router.push('/logical-systems')"
+                  >
+                    + Manage Logical-Systems
+                  </button>
+                </label>
                 <select v-model="form.logical_system" class="select mono" @change="onLogicalSystemChange">
                   <option value="">Global / Root (No Logical-System)</option>
                   <option v-for="lsName in selectableLSYSOptions" :key="lsName" :value="lsName">
@@ -666,7 +716,17 @@ onMounted(loadAll)
                 </select>
               </div>
               <div class="form-field">
-                <label>Select Routing-Instance (Defined in Routers &amp; Communities)</label>
+                <label style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
+                  <span>Select Routing-Instance</span>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    style="padding: 1px 7px; font-size: 11px"
+                    @click="showWizard = false; router.push('/routing-instances')"
+                  >
+                    + Manage Routing-Instances
+                  </button>
+                </label>
                 <select v-model="form.routing_instance" class="select mono">
                   <option value="">Main Routing Table (inet.0 / inet6.0 — None)</option>
                   <option v-for="vrName in selectableVROptions" :key="vrName" :value="vrName">
@@ -682,7 +742,7 @@ onMounted(loadAll)
                 <input
                   v-model="form.neighbor_ip"
                   class="input mono"
-                  :placeholder="form.address_family === 6 && !form.dual_stack ? '2001:db8:ffff::2' : '10.1.10.151'"
+                  :placeholder="form.address_family === 6 && !form.dual_stack ? '2001:db8:ffff::2' : '192.0.2.2'"
                   required
                 />
               </div>
@@ -691,7 +751,7 @@ onMounted(loadAll)
                 <input
                   v-model="form.local_ip_cidr"
                   class="input mono"
-                  :placeholder="form.address_family === 6 && !form.dual_stack ? '2001:db8:ffff::1/127' : '10.1.10.150/31'"
+                  :placeholder="form.address_family === 6 && !form.dual_stack ? '2001:db8:ffff::1/127' : '192.0.2.1/31'"
                 />
               </div>
               <template v-if="form.dual_stack">
@@ -706,11 +766,11 @@ onMounted(loadAll)
               </template>
               <div class="form-field">
                 <label>Interface Name (IFD)</label>
-                <input v-model="form.interface_name" class="input mono" placeholder="ae2" />
+                <input v-model="form.interface_name" class="input mono" placeholder="ae0" />
               </div>
               <div class="form-field">
                 <label>Sub-Interface Unit / VLAN ID</label>
-                <input v-model.number="form.vlan_unit" type="number" class="input mono" placeholder="622" />
+                <input v-model.number="form.vlan_unit" type="number" class="input mono" placeholder="100" />
               </div>
               <div class="form-field">
                 <label>Outbound Export Route Mode</label>
@@ -721,11 +781,11 @@ onMounted(loadAll)
                 </select>
               </div>
               <div class="form-field">
-                <label>Synchronization Mode *</label>
+                <label>Prefix-List Sync Policy (Subsequent PL-* Only)</label>
                 <select v-model="form.sync_mode" class="select">
-                  <option value="observe_only">1. observe_only (Generate Diff Only)</option>
-                  <option value="manual_approve">2. manual_approve (Human Confirm Push)</option>
-                  <option value="auto_apply">3. auto_apply (Autonomous Safe Push)</option>
+                  <option value="observe_only">1. observe_only (Web Template &amp; Diff Only — No Router Push)</option>
+                  <option value="manual_approve">2. manual_approve (Confirm Before Pushing PL-*)</option>
+                  <option value="auto_apply">3. auto_apply (Autonomous PL-* Sync Only)</option>
                 </select>
               </div>
               <div class="form-field">
@@ -776,7 +836,17 @@ onMounted(loadAll)
             </div>
 
             <div class="form-field">
-              <label>Point-and-Click Inbound BGP Communities (`then community + &lt;NAME&gt;`)</label>
+              <label style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+                <span>Point-and-Click Inbound BGP Communities (`then community + &lt;NAME&gt;`)</span>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  style="padding: 2px 8px; font-size: 11.5px"
+                  @click="showWizard = false; router.push('/communities')"
+                >
+                  + Manage BGP Communities
+                </button>
+              </label>
               <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px">
                 <label
                   v-for="c in importCommunities"
@@ -798,6 +868,20 @@ onMounted(loadAll)
 
           <!-- STEP 4 -->
           <div v-if="wizardStep === 4" style="display: flex; flex-direction: column; gap: 12px">
+            <div
+              style="
+                padding: 10px 14px;
+                border-radius: 8px;
+                background: var(--accent-soft);
+                color: var(--text-primary);
+                font-size: 12.5px;
+              "
+            >
+              <strong>Web Template Display Only:</strong> Generating or saving a BGP Peer only displays and archives this Junos
+              <code>set</code> template on the Web UI for operator copy/paste — BGP Peer, interface, and policy configurations are
+              <strong>never</strong> pushed directly to routers.
+            </div>
+
             <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px">
               <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
                 <span class="badge badge-info mono">
@@ -815,7 +899,7 @@ onMounted(loadAll)
                   </span>
                 </template>
               </div>
-              <div style="display: flex; gap: 8px">
+              <div style="display: flex; gap: 8px; flex-wrap: wrap">
                 <label style="display: flex; align-items: center; gap: 6px; font-size: 12.5px">
                   <input v-model="form.refresh_irr_first" type="checkbox" />
                   <span>Query live bgpq4 on render</span>
@@ -831,6 +915,10 @@ onMounted(loadAll)
                 >
                   <Copy :size="13" />
                   <span>Copy Set Commands</span>
+                </button>
+                <button type="button" class="btn btn-sm" @click="downloadPreviewConfig">
+                  <Download :size="13" />
+                  <span>Download .conf</span>
                 </button>
               </div>
             </div>
@@ -861,10 +949,10 @@ onMounted(loadAll)
             @click="generatePreview"
           >
             <Eye :size="14" />
-            <span>{{ previewLoading ? 'Rendering...' : 'Preview Hardened Junos Config →' }}</span>
+            <span>{{ previewLoading ? 'Rendering...' : 'Render Junos Template →' }}</span>
           </button>
           <button v-if="wizardStep === 4" type="button" class="btn btn-success" @click="submitPeerWizard">
-            Save Peer &amp; Archive Config
+            Save Template to Vault
           </button>
         </div>
       </div>
