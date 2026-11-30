@@ -188,6 +188,86 @@ const cronPresets = [
   { label: 'Daily 03:30', expr: '30 3 * * *' },
 ]
 
+const pinnedTimezones = [
+  'UTC',
+  'Asia/Hong_Kong',
+  'Asia/Shanghai',
+  'Asia/Taipei',
+  'Asia/Macau',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+  'Asia/Seoul',
+  'Asia/Bangkok',
+  'Asia/Jakarta',
+  'Asia/Kuala_Lumpur',
+  'Asia/Kolkata',
+  'Asia/Dubai',
+  'Europe/London',
+  'Europe/Frankfurt',
+  'Europe/Amsterdam',
+  'Europe/Paris',
+  'Europe/Zurich',
+  'America/New_York',
+  'America/Chicago',
+  'America/Denver',
+  'America/Los_Angeles',
+  'America/Toronto',
+  'America/Sao_Paulo',
+  'Australia/Sydney',
+  'Pacific/Auckland',
+]
+
+function getTimezoneOffsetLabel(tz: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      timeZoneName: 'shortOffset',
+    }).formatToParts(new Date())
+    const offset = parts.find((p) => p.type === 'timeZoneName')?.value || ''
+    return offset.replace('GMT', 'UTC')
+  } catch {
+    return ''
+  }
+}
+
+const allTimezoneList = (() => {
+  const seen = new Set<string>()
+  const ordered: string[] = []
+  for (const tz of pinnedTimezones) {
+    if (!seen.has(tz)) {
+      seen.add(tz)
+      ordered.push(tz)
+    }
+  }
+  try {
+    const supported: string[] = (Intl as any).supportedValuesOf?.('timeZone') || []
+    for (const tz of supported) {
+      if (!seen.has(tz)) {
+        seen.add(tz)
+        ordered.push(tz)
+      }
+    }
+  } catch {
+    // Fallback to pinnedTimezones on older runtimes
+  }
+  return ordered.map((tz) => {
+    const off = getTimezoneOffsetLabel(tz)
+    return {
+      value: tz,
+      label: off ? `${tz} (${off})` : tz,
+      keywords: `${tz} ${off}`,
+    }
+  })
+})()
+
+const timezoneOptions = computed(() => {
+  const cur = (settingsMap.value.sync_timezone || '').trim()
+  if (cur && !allTimezoneList.some((item) => item.value === cur)) {
+    return [{ value: cur, label: cur }, ...allTimezoneList]
+  }
+  return allTimezoneList
+})
+
 async function loadSettings() {
   const [res, custList] = await Promise.all([
     apiRequest<{ settings: any[] }>('/settings'),
@@ -374,8 +454,15 @@ onMounted(() => {
 
             <div class="form-field">
               <label><span>Schedule Timezone (IANA)</span></label>
-              <input v-model="settingsMap.sync_timezone" class="input mono" @change="previewCron" />
-              <span class="field-hint">e.g. <code>UTC</code>, <code>Asia/Hong_Kong</code>, <code>America/New_York</code>.</span>
+              <SearchableSelect
+                v-model="settingsMap.sync_timezone"
+                :options="timezoneOptions"
+                mono
+                placeholder="Select IANA Timezone..."
+                search-placeholder="Search city, region, or UTC offset..."
+                @change="previewCron"
+              />
+              <span class="field-hint">Select from standard IANA timezones (with live UTC offset).</span>
             </div>
 
             <div class="form-field">

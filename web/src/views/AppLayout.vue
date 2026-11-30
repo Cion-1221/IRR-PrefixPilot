@@ -268,7 +268,7 @@ function handleLogout() {
 
       <footer class="app-footer">
         <span>
-          Copyright &copy; 2026 Alan &lt;<a href="mailto:alan.xiao@cionsiu.com">alan.xiao@cionsiu.com</a>&gt;. All rights reserved.
+          Copyright &copy; 2026 <a href="mailto:alan.xiao@cionsiu.com" style="font-weight: 600">Alan</a>. All rights reserved.
         </span>
         <span>IRR PrefixPilot &middot; BGP Prefix &amp; Routing Policy Automation</span>
       </footer>

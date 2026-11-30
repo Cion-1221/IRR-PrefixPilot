@@ -89,7 +89,7 @@ async function handleSignIn() {
     </div>
 
     <footer class="login-footer">
-      Copyright &copy; 2026 Alan &lt;<a href="mailto:alan.xiao@cionsiu.com">alan.xiao@cionsiu.com</a>&gt;. All rights reserved.
+      Copyright &copy; 2026 <a href="mailto:alan.xiao@cionsiu.com" style="font-weight: 600">Alan</a>. All rights reserved.
     </footer>
   </div>
 </template>
