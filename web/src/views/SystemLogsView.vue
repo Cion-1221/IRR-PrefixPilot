@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
 import { onMounted, ref } from 'vue'
-import { CalendarClock, Plus, RefreshCw, Save } from 'lucide-vue-next'
+import { CalendarClock, Plus, RefreshCw, Save, Wifi } from 'lucide-vue-next'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
@@ -17,6 +17,7 @@ const activeTab = ref<'settings' | 'logs' | 'audit' | 'users'>('settings')
 const settingsMap = ref<Record<string, string>>({})
 const nextRunsPreview = ref<string[]>([])
 const savingSettings = ref(false)
+const testingIRRd = ref(false)
 
 // Logs state
 const logType = ref<'peer-sync' | 'system'>('peer-sync')
@@ -74,6 +75,21 @@ async function saveSettings() {
     notify(err.message, 'error')
   } finally {
     savingSettings.value = false
+  }
+}
+
+async function testIRRd() {
+  testingIRRd.value = true
+  try {
+    const res = await apiRequest<{ message: string }>('/settings/test-irrd', {
+      method: 'POST',
+      body: JSON.stringify({ irr_server_host: (settingsMap.value.irr_server_host || '').trim() }),
+    })
+    notify(res.message, 'success')
+  } catch (err: any) {
+    notify(err.message, 'error')
+  } finally {
+    testingIRRd.value = false
   }
 }
 
@@ -186,8 +202,24 @@ onMounted(() => {
 
         <div class="form-grid">
           <div class="form-field">
-            <label>Default IRR Sources (`bgpq4 -S`)</label>
-            <input v-model="settingsMap.irr_default_sources" class="input mono" />
+            <label style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
+              <span>IRRd Server Address (`bgpq4 -h`, Self-Hosted or Public)</span>
+              <button
+                type="button"
+                class="btn btn-sm"
+                style="padding: 1px 7px; font-size: 11px"
+                :disabled="testingIRRd"
+                @click="testIRRd"
+              >
+                <Wifi :size="11" />
+                <span>{{ testingIRRd ? 'Testing...' : 'Test IRRd' }}</span>
+              </button>
+            </label>
+            <input
+              v-model="settingsMap.irr_server_host"
+              class="input mono"
+              placeholder="Blank = default rr.ntt.net:43 (or e.g. 10.20.1.50:43)"
+            />
           </div>
           <div class="form-field">
             <label>`bgpq4` Worker Pool Concurrency</label>

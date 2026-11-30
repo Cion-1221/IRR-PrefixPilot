@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"irr-prefixpilot/internal/config"
+	"irr-prefixpilot/internal/irr"
 	"irr-prefixpilot/internal/model"
 	"irr-prefixpilot/internal/repository"
 	"irr-prefixpilot/internal/scheduler"
@@ -99,6 +100,7 @@ func NewServer(cfg *config.Config, svc *service.Service, cipher *crypto.Cipher, 
 		opWrite := authed.Group("")
 		opWrite.Use(RequireRoles(model.RoleAdmin, model.RoleOperator))
 		{
+			opWrite.POST("/settings/test-irrd", s.handleTestIRRd)
 			opWrite.POST("/routers/:id/test-netconf", s.handleTestRouterNetconf)
 			opWrite.POST("/routers/:id/sync-metadata", s.handleSyncRouterMetadata)
 			opWrite.POST("/routers/:id/collect", s.handleCollectRouter)
@@ -450,6 +452,15 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 		updates["router_default_source_ip"] = normSrc
 	}
 
+	if rawIRRd, hasIRRd := updates["irr_server_host"]; hasIRRd {
+		normIRRd, irrErr := irr.ValidateIRRServerHost(rawIRRd)
+		if irrErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": irrErr.Error()})
+			return
+		}
+		updates["irr_server_host"] = normIRRd
+	}
+
 	if err := s.svc.Repo().UpdateSettings(ctx, updates); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -484,6 +495,19 @@ func (s *Server) handleCronPreview(c *gin.Context) {
 		formatted[i] = t.Format("2006-01-02 15:04:05 MST")
 	}
 	c.JSON(http.StatusOK, gin.H{"next_runs": formatted})
+}
+
+func (s *Server) handleTestIRRd(c *gin.Context) {
+	var req struct {
+		IRRServerHost string `json:"irr_server_host"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	summary, err := irr.ProbeIRRdServer(c.Request.Context(), req.IRRServerHost, 8*time.Second)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": summary})
 }
 
 func (s *Server) handleTriggerAll(c *gin.Context) {
@@ -1094,6 +1118,12 @@ func (s *Server) handleCreateCustomer(c *gin.Context) {
 	}
 	item.ID = 0
 	item.CustomerCode = strings.ToUpper(strings.TrimSpace(item.CustomerCode))
+	normIRRd, irrErr := irr.ValidateIRRServerHost(item.IRRServer)
+	if irrErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": irrErr.Error()})
+		return
+	}
+	item.IRRServer = normIRRd
 	if item.MaxPrefixesV4 <= 0 {
 		item.MaxPrefixesV4 = 2000
 	}
@@ -1128,6 +1158,12 @@ func (s *Server) handleUpdateCustomer(c *gin.Context) {
 	item.ID = existing.ID
 	item.CreatedAt = existing.CreatedAt
 	item.CustomerCode = strings.ToUpper(strings.TrimSpace(item.CustomerCode))
+	normIRRd, irrErr := irr.ValidateIRRServerHost(item.IRRServer)
+	if irrErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": irrErr.Error()})
+		return
+	}
+	item.IRRServer = normIRRd
 	if err := s.svc.Repo().UpdateCustomer(c.Request.Context(), &item); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

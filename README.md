@@ -29,7 +29,7 @@ Pre-compiled **backend server binaries** (`irr-prefixpilot-linux-amd64` / `arm64
 
 ## 1. Core Capabilities
 
-* **Pure IRR Driven (`bgpq4` Dual-Stack IPv4 + IPv6)**: Supports every customer IRR topology—single ASN covering `v4+v6` or separate `IPv4 ASN` + `IPv6 ASN`, separate `IPv4 AS-SET` / `IPv6 AS-SET` or identical shared `AS-SET` (plus automatic fallback to `AS<IPv4 ASN>` / `AS<IPv6 ASN>` when blank)—along with `-A` subnet aggregation, static extra prefixes, and **empty-list**, **per-customer ceiling (`1K–15K+`)**, and **sudden drop-ratio (`drop_guard_pct`)** safety guardrails.
+* **Pure IRR Driven (`bgpq4` Dual-Stack IPv4 + IPv6, Self-Hosted or Public IRRd)**: Connects by default to `rr.ntt.net:43` or to your **self-hosted / custom IRRd server (`bgpq4 -h host[:port]`)** configured in the Web UI (globally or per-customer, with 1-click TCP/`!v` probe); supports single ASN (`v4+v6`) or separate `IPv4 ASN` + `IPv6 ASN`, separate or shared `IPv4 AS-SET` / `IPv6 AS-SET` (including `SOURCE::AS-SET` root pinning and automatic fallback to `AS<ASN>`), `-A` subnet aggregation, static extra prefixes, and **empty-list**, **per-customer ceiling (`1K–15K+`)**, and **sudden drop-ratio (`drop_guard_pct`)** safety guardrails.
 * **Web-Defined Dictionaries & Loopback Source IP Binding**: Dynamically define Border Routers, custom `logical-systems`, custom `routing-instances`, BGP Communities, and IPT Product Profiles in the Web UI (or import them in 1 click via NETCONF `Scan Dict`), and bind outbound SSH NETCONF connections to a specific **Server Loopback / Source IP** (globally or per-router) to match router `lo0` firewall whitelists.
 * **4-Step BGP Peer Turn-Up Wizard & Config Vault**: Single-stack (`inet` / `inet6`) or **1-click Dual-Stack (`IPv4 + IPv6`)** Peer provisioning across single or multi-homed routers; point-and-click assembly of hardened Junos `set` configurations (eliminating `0.0.0.0/0` / `::/0` placeholders, enforcing RTBH `next-hop discard`, fixing `then next term` policy fallthrough, and archiving each Peer's full BGP config permanently).
 * **Three Sync Modes & Dual-Track Oxidized History**: Per-Peer `observe_only`, `manual_approve`, and `auto_apply` modes; independent rolling revision history (`N` versions) for both `bgpq4` snapshots and live router `prefix-list` states; virtualized 10K-line **Monaco DiffEditor** with **Light / Dark / Auto** themes and 1-click NETCONF rollback.
@@ -50,7 +50,7 @@ Pre-compiled **backend server binaries** (`irr-prefixpilot-linux-amd64` / `arm64
 
 | Direction | Port / Protocol | Source / Destination | Purpose |
 | :--- | :--- | :--- | :--- |
-| **Outbound** | **TCP `43`** + DNS `53` | Public IRR WHOIS servers (`whois.radb.net`, `whois.apnic.net`, `whois.ripe.net`, `whois.arin.net`, etc.) | **Required** for `bgpq4` prefix resolution |
+| **Outbound** | **TCP `43`** *(or custom IRRd port)* + DNS `53` | Default public IRRd (`rr.ntt.net:43`), or your self-hosted internal IRRd server (`bgpq4 -h` configured in Web UI) | **Required** for `bgpq4` prefix resolution |
 | **Outbound** | **TCP `830`** | Management IPs of Juniper Junos border routers | **Required** for SSH NETCONF collection & atomic commits |
 | **Outbound** | **TCP `443`** *(Optional)* | Slack / Lark / Telegram webhook endpoints | Optional ticket & safeguard alert notifications |
 | **Inbound** | **TCP `80` / `443`** | Internal NOC / Bastion / VPN | Operator Web UI access via Caddy, Nginx, or Apache (`127.0.0.1:8080` and DB ports stay local-only) |
@@ -386,8 +386,9 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
    - Click **Scan Dict** to automatically import existing `logical-systems`, `routing-instances`, and `policy-options community` entries from the router—or define your custom names manually under the **Logical-Systems**, **Routing-Instances**, **BGP Communities**, and **Product Profiles** tabs.
    - Click **Collect** to snapshot all live `prefix-list` configurations currently on the router.
 
-3. **Onboard Customers (`Customers & IRR`)**
-   - Add each downstream customer: specify **IPv4 / Primary ASN** (plus optional separate **IPv6 ASN** if different), **IPv4 AS-SET** and **IPv6 AS-SET** (enter the same `AS-SET` in both if shared, separate `AS-SET`s, or leave blank to query `AS<ASN>` directly), and `Max Prefixes` ceilings, then click **Query v4+v6** to populate both IPv4 and IPv6 IRR snapshots concurrently.
+3. **Configure IRRd Server (Optional) & Onboard Customers (`Customers & IRR`)**
+   - If you run a self-hosted IRRd server (or prefer a specific IRRd endpoint), go to **System & Logs → Hot Settings & Cron**, enter **IRRd Server Address (`bgpq4 -h`)** (e.g. `10.20.1.50:43`), click **Test IRRd** to verify reachability, and save (leave blank to use default `rr.ntt.net:43`).
+   - Add each downstream customer: specify **IPv4 / Primary ASN** (plus optional separate **IPv6 ASN** if different), **IPv4 AS-SET** and **IPv6 AS-SET** (enter the same `AS-SET` in both if shared, separate `AS-SET`s, or leave blank to query `AS<ASN>` directly), optional per-customer IRRd override, and `Max Prefixes` ceilings, then click **Query v4+v6** to populate both IPv4 and IPv6 IRR snapshots concurrently.
 
 4. **Provision Peers & Execute Phased Cutover (`Peers & Config Vault`)**
    - Launch **New Customer Peer Wizard**: select target Router(s), choose **IPv4 Only**, **IPv6 Only**, or **Dual-Stack (`IPv4 + IPv6`)**, pick `Logical-System` & `Routing-Instance` from the dropdowns, check desired inbound BGP Communities, preview/copy the hardened Junos turn-up `set` commands, and save.

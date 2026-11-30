@@ -91,7 +91,7 @@ func DefaultSettingsMap() []model.SystemSetting {
 		{SettingKey: "sync_cron_expr", SettingValue: "0 */2 * * *", Description: "Cron schedule expression for periodic IRR and router sync pipeline", UpdatedAt: now},
 		{SettingKey: "sync_timezone", SettingValue: "Asia/Hong_Kong", Description: "IANA timezone for scheduled Cron execution", UpdatedAt: now},
 		{SettingKey: "global_auto_apply_enabled", SettingValue: "true", Description: "Master kill-switch for automatic NETCONF deployments during maintenance windows", UpdatedAt: now},
-		{SettingKey: "irr_default_sources", SettingValue: "APNIC,RIPE,ARIN,LACNIC,AFRINIC,RADB", Description: "Default IRR source priority order passed to bgpq4 -S", UpdatedAt: now},
+		{SettingKey: "irr_server_host", SettingValue: "", Description: "Custom IRRd server address passed to bgpq4 -h (host or host:port); blank uses bgpq4 default rr.ntt.net:43", UpdatedAt: now},
 		{SettingKey: "irr_worker_concurrency", SettingValue: "6", Description: "Maximum concurrent bgpq4 worker processes", UpdatedAt: now},
 		{SettingKey: "irr_cmd_timeout_sec", SettingValue: "45", Description: "Timeout in seconds for a single bgpq4 command execution", UpdatedAt: now},
 		{SettingKey: "irr_keep_revisions", SettingValue: "30", Description: "Number of historical bgpq4 revisions retained per customer and address family", UpdatedAt: now},
@@ -106,6 +106,9 @@ func DefaultSettingsMap() []model.SystemSetting {
 
 // SeedDefaults populates missing system settings, default admin user, and baseline BGP Community / Product Profile dictionaries.
 func SeedDefaults(db *gorm.DB) error {
+	// Clean up deprecated irr_default_sources setting if upgrading from an earlier release.
+	_ = db.Where("setting_key = ?", "irr_default_sources").Delete(&model.SystemSetting{}).Error
+
 	for _, s := range DefaultSettingsMap() {
 		var count int64
 		if err := db.Model(&model.SystemSetting{}).Where("setting_key = ?", s.SettingKey).Count(&count).Error; err != nil {

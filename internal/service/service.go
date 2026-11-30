@@ -153,9 +153,9 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, 
 	webhookURL := strings.TrimSpace(settings["webhook_notify_url"])
 
 	irrOpts := irr.Options{
-		DefaultSources: settings["irr_default_sources"],
-		Concurrency:    parsePositiveInt(settings["irr_worker_concurrency"], 6),
-		TimeoutSec:     parsePositiveInt(settings["irr_cmd_timeout_sec"], 45),
+		DefaultServer: settings["irr_server_host"],
+		Concurrency:   parsePositiveInt(settings["irr_worker_concurrency"], 6),
+		TimeoutSec:    parsePositiveInt(settings["irr_cmd_timeout_sec"], 45),
 	}
 
 	// === Step 1: Collect live prefix-lists concurrently from all enabled routers ===

@@ -168,9 +168,9 @@ func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]
 	settings, _ := s.repo.GetSettingsMap(ctx)
 	keep := parsePositiveInt(settings["irr_keep_revisions"], 30)
 	opts := irr.Options{
-		DefaultSources: settings["irr_default_sources"],
-		Concurrency:    2,
-		TimeoutSec:     parsePositiveInt(settings["irr_cmd_timeout_sec"], 45),
+		DefaultServer: settings["irr_server_host"],
+		Concurrency:   2,
+		TimeoutSec:    parsePositiveInt(settings["irr_cmd_timeout_sec"], 45),
 	}
 
 	var jobs []irr.JobSpec

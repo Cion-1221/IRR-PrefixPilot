@@ -25,7 +25,7 @@ const custForm = ref({
   asn_v6: '' as string | number,
   as_set_v4: '',
   as_set_v6: '',
-  irr_sources: '',
+  irr_server: '',
   aggregate_enabled: true,
   max_prefixes_v4: 2000,
   max_prefixes_v6: 2000,
@@ -67,7 +67,7 @@ function openNewCustomer() {
     asn_v6: '',
     as_set_v4: '',
     as_set_v6: '',
-    irr_sources: '',
+    irr_server: '',
     aggregate_enabled: true,
     max_prefixes_v4: 2000,
     max_prefixes_v6: 2000,
@@ -89,7 +89,7 @@ function openEditCustomer(c: any) {
     asn_v6: c.asn_v6 && c.asn_v6 > 0 ? c.asn_v6 : '',
     as_set_v4: c.as_set_v4,
     as_set_v6: c.as_set_v6,
-    irr_sources: c.irr_sources,
+    irr_server: c.irr_server || '',
     aggregate_enabled: c.aggregate_enabled,
     max_prefixes_v4: c.max_prefixes_v4,
     max_prefixes_v6: c.max_prefixes_v6,
@@ -117,7 +117,7 @@ async function saveCustomer() {
     asn_v6: Number.isFinite(parsedV6ASN) && parsedV6ASN > 0 ? parsedV6ASN : 0,
     as_set_v4: custForm.value.as_set_v4.trim(),
     as_set_v6: custForm.value.as_set_v6.trim(),
-    irr_sources: custForm.value.irr_sources,
+    irr_server: custForm.value.irr_server.trim(),
     aggregate_enabled: custForm.value.aggregate_enabled,
     max_prefixes_v4: Number(custForm.value.max_prefixes_v4),
     max_prefixes_v6: Number(custForm.value.max_prefixes_v6),
@@ -279,6 +279,14 @@ onMounted(loadCustomers)
                 <div style="font-size: 11.5px; color: var(--text-muted)">v6: {{ resolveCustomerTarget(c, 6) }}</div>
               </template>
               <span v-if="c.aggregate_enabled" class="badge badge-info" style="margin-left: 6px">-A</span>
+              <span
+                v-if="c.irr_server"
+                class="badge badge-info mono"
+                style="margin-left: 6px"
+                title="Custom IRRd Server (-h Override)"
+              >
+                @{{ c.irr_server }}
+              </span>
             </td>
             <td>
               <template v-if="getSnap(c, 4)">
@@ -391,7 +399,7 @@ onMounted(loadCustomers)
               </div>
               <div class="form-field">
                 <label>IPv4 AS-SET (Optional — blank queries AS&lt;IPv4 ASN&gt;)</label>
-                <input v-model="custForm.as_set_v4" class="input mono" placeholder="e.g. AS-ALLCLOUD" />
+                <input v-model="custForm.as_set_v4" class="input mono" placeholder="e.g. AS-ALLCLOUD or APNIC::AS-ALLCLOUD" />
               </div>
               <div class="form-field">
                 <label style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
@@ -413,8 +421,12 @@ onMounted(loadCustomers)
                 />
               </div>
               <div class="form-field">
-                <label>Custom IRR Sources (-S Override)</label>
-                <input v-model="custForm.irr_sources" class="input mono" placeholder="Inherit global default if empty" />
+                <label>Custom IRRd Server (-h Override, Optional)</label>
+                <input
+                  v-model="custForm.irr_server"
+                  class="input mono"
+                  placeholder="Blank = inherit global IRRd (or e.g. 10.20.1.50:43)"
+                />
               </div>
               <div class="form-field">
                 <label>Max IPv4 Prefixes Ceiling (1K–15K+ supported)</label>

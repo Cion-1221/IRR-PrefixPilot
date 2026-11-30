@@ -29,7 +29,7 @@
 
 ## 1. 核心功能概览
 
-* **纯 IRR 驱动（`bgpq4` 全场景 IPv4 + IPv6 双栈）**：全面覆盖各类现网客户注册形态——支持**单 ASN 包含 `v4+v6`** 或**独立的 `IPv4 ASN` + `IPv6 ASN`**，支持 **`IPv4 AS-SET` / `IPv6 AS-SET` 分开独立填写**或**填同一个代表共用 `AS-SET`**（留空时自动分别降级查询 `AS<IPv4 ASN>` / `AS<IPv6 ASN>`）；支持 `-A` 连续子网聚合、手工补充网段，以及**空列表拦截**、**客户级最大条数熔断（支持 1K~15K+）**、**单次暴跌保护（`drop_guard_pct`）**三重防呆。
+* **纯 IRR 驱动（`bgpq4` 全场景 IPv4 + IPv6 双栈，原生支持自建或公网 IRRd）**：默认连接 `rr.ntt.net:43`，同时支持在 Web 端随时指定**自建或特定 IRRd 服务器地址（`bgpq4 -h host[:port]`，支持全局配置、一键连通性探测及单客户独立覆盖，无需手工维护 `-S`）**；全面覆盖**单 ASN 包含 `v4+v6`** 或**独立 `IPv4 ASN` + `IPv6 ASN`**、**`IPv4 AS-SET` / `IPv6 AS-SET` 分开或相同共用**（兼容 `APNIC::AS-XXX` 权威源前缀写法，留空自动查 `AS<ASN>`），内置**空列表拦截**、**客户级最大条数熔断（支持 1K~15K+）**、**单次暴跌保护（`drop_guard_pct`）**三重防呆。
 * **全字典化点选与指定源 IP（Loopback IP）出向连接**：支持在 Web 端配置服务器连接路由器的**出向源 IP（如 Loopback IP，支持全局默认 + 单台 Router 独立指定）**，精准匹配路由器 `lo0` 防火墙白名单；同时支持在 Web 端自定义多台边界 Router、`logical-systems`、`routing-instances`、BGP Communities 与产品线预设（亦支持通过只读 NETCONF `Scan Dict` 一键扫描导入）。
 * **四步 BGP Peer 开局向导与永久归档**：支持单栈（`IPv4` / `IPv6`）或**一键双栈（`Dual-Stack: IPv4 + IPv6`）**同时开通并生成两套绑定记录（`PL-C-...` 与 `PL-C-...-V6`）；下拉选择 Router / LSYS / VR 并勾选 Community，一键渲染加固后的标准 Junos `set` 开局配置（杜绝 `0.0.0.0/0` / `::/0` 临时裸奔、强制黑洞 `next-hop discard`、消除 `then next term` 穿透漏洞），配置永久保存在对应 Peer 档案中。
 * **三种同步模式与双轨历史版本库**：每个 Peer 独立设置 `observe_only`（只生成不下发）、`manual_approve`（人工审批下发）、`auto_apply`（自动下发）；同时保留 `bgpq4` 历史版本与路由器实际 `prefix-list` 类 Oxidized 历史版本，集成 **Monaco 万行级虚拟滚动 Diff 对比器**（支持 **Light / Dark / Auto** 三种主题）与一键 NETCONF 回滚。
@@ -50,7 +50,7 @@
 
 | 流量方向 | 协议 / 端口 | 源 / 目标地址 | 用途说明 |
 | :--- | :--- | :--- | :--- |
-| **出向 (Outbound)** | **TCP `43`** + DNS `53` | 公网 IRR 服务器（`whois.radb.net`、`whois.apnic.net`、`whois.ripe.net`、`whois.arin.net` 等） | **`bgpq4` 必需**：查询客户 `AS-SET` / `ASN` 注册前缀 |
+| **出向 (Outbound)** | **TCP `43`** *(或自建 IRRd 自定义端口)* + DNS `53` | 默认公网 IRRd（`rr.ntt.net:43`），或你在 Web 端配置的**内网自建 IRRd 服务器**（`bgpq4 -h`） | **`bgpq4` 必需**：查询客户 `AS-SET` / `ASN` 注册前缀 |
 | **出向 (Outbound)** | **TCP `830`** | 机房各台 Juniper MX 边界路由器管理 IP | **NETCONF 必需**：采集现网 `prefix-list` 与原子推送配置 |
 | **出向 (Outbound)** | **TCP `443`** *(可选)* | 飞书 / 钉钉 / Slack / Telegram Webhook 地址 | 可选：发送待审批工单与防呆拦截告警通知 |
 | **入向 (Inbound)** | **TCP `80` / `443`** | 运维办公网 / 跳板机 / VPN | 访问 Web 界面（后端 `127.0.0.1:8080` 与数据库端口仅监听本机回环，不对外暴露） |
@@ -388,8 +388,9 @@ sudo apache2ctl configtest && sudo systemctl enable --now apache2 && sudo system
    - 点击 **Scan Dict** 一键从路由器自动扫描导入现存的 `Logical-Systems`、`Routing-Instances` 与 `BGP Communities`（也可在上方对应标签页纯手工新增定义各业务场景下的自定义实例名与产品线预设 `Product Profiles`）。
    - 点击 **Collect** 采集一次路由器上当前所有的实际 `prefix-list` 作为基准版本。
 
-3. **录入下游客户并拉取 IRR（`Customers & IRR`）**
-   - 点击 **Add Customer** 录入客户简称、**IPv4 / 主 ASN**（若客户 IPv6 使用另一个独立 ASN，填在 **IPv6 ASN** 即可；留空则代表单 ASN 同时包含 `v4+v6`）、**IPv4 AS-SET** 与 **IPv6 AS-SET**（支持分开填不同 `AS-SET`、填相同名字代表共用同一个 `AS-SET`，或留空直接按各自 ASN 查询）及最大前缀条数上限，点击 **Query v4+v6** 立即并发拉取生成 IPv4 与 IPv6 快照版本。
+3. **配置自建 IRRd 地址（可选）并录入下游客户（`Customers & IRR`）**
+   - 若使用内网自建 IRRd（或特定 IRRd 服务器），可在 **System & Logs → Hot Settings & Cron** 中填写 **IRRd Server Address (`bgpq4 -h`)**（如 `10.20.1.50:43`），点击 **Test IRRd** 一键验证连通与版本返回后保存（留空则默认查 `rr.ntt.net:43`）。
+   - 点击 **Add Customer** 录入客户简称、**IPv4 / 主 ASN**（若客户 IPv6 使用独立 ASN 则填在 **IPv6 ASN**；留空代表单 ASN 包含 `v4+v6`）、**IPv4 AS-SET** 与 **IPv6 AS-SET**（分开填不同值、填相同值共用，或留空直接按各自 ASN 查询；个别特殊客户也可单独覆盖 `-h` 地址）及最大前缀条数上限，点击 **Query v4+v6** 立即并发拉取生成 IPv4 与 IPv6 快照版本。
 
 4. **配置 Peer 绑定与三阶段零风险割接（`Peers & Config Vault`）**
    - 点击 **New Customer Peer Wizard**：选择客户与目标 Router（双上联可一次勾选两台） $\rightarrow$ 选择单栈或 **Dual-Stack（一次同时开通 IPv4 + IPv6 两个 Peer）**，并从下拉框选择目标 `Logical-System` 与 `Routing-Instance` $\rightarrow$ 勾选需要附加的 BGP Communities $\rightarrow$ 预览并持久保存标准开局配置。

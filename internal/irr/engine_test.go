@@ -5,17 +5,21 @@ package irr
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"irr-prefixpilot/internal/model"
 )
 
 type mockRunner struct {
-	outputs map[string]string
+	outputs  map[string]string
+	lastArgs []string
 }
 
-func (m mockRunner) Run(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+func (m *mockRunner) Run(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+	m.lastArgs = append([]string(nil), args...)
 	target := args[len(args)-1]
 	out, ok := m.outputs[target]
 	if !ok {
@@ -30,15 +34,16 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 		largeEntries = append(largeEntries, fmt.Sprintf(`{"prefix":"198.51.%d.0/24","exact":true}`, i))
 	}
 
-	eng := NewEngine("/usr/bin/bgpq4", mockRunner{
+	runner := &mockRunner{
 		outputs: map[string]string{
 			"AS-ALLCLOUD": `{"ipp_prefixes":[{"prefix":"203.0.113.0/24","exact":true},{"prefix":"198.51.100.0/22","exact":true}]}`,
 			"AS-EMPTY":    `{"ipp_prefixes":[]}`,
 			"AS-HUGE":     `{"ipp_prefixes":[` + strings.Join(largeEntries, ",") + `]}`,
 		},
-	})
+	}
+	eng := NewEngine("/usr/bin/bgpq4", runner)
 
-	// 1. Normal lookup + extra prefix merge + deterministic sort
+	// 1. Normal lookup with custom self-hosted IRRd (-h 10.20.1.50:8043) and NO -S flag
 	cust := &model.Customer{
 		ID:                  1,
 		CustomerCode:        "ALLCLOUD",
@@ -48,9 +53,14 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 		DropGuardPct:        80,
 		ExtraPrefixesV4JSON: `["192.0.2.0/24"]`,
 	}
-	res := eng.FetchCustomer(context.Background(), cust, 4, 0, Options{DefaultSources: "APNIC,RADB"})
-	if res.Status != model.FetchStatusOK || res.PrefixCount != 3 {
-		t.Fatalf("expected 3 ok prefixes, got status=%s count=%d err=%s", res.Status, res.PrefixCount, res.ErrorMessage)
+	res := eng.FetchCustomer(context.Background(), cust, 4, 0, Options{DefaultServer: "10.20.1.50:8043"})
+	if res.Status != model.FetchStatusOK || res.PrefixCount != 3 || res.EffectiveServer != "10.20.1.50:8043" {
+		t.Fatalf("expected 3 ok prefixes via 10.20.1.50:8043, got status=%s count=%d srv=%s err=%s",
+			res.Status, res.PrefixCount, res.EffectiveServer, res.ErrorMessage)
+	}
+	joinedArgs := strings.Join(runner.lastArgs, " ")
+	if !strings.Contains(joinedArgs, "-h 10.20.1.50:8043") || strings.Contains(joinedArgs, "-S") {
+		t.Fatalf("expected -h 10.20.1.50:8043 and no -S flag, got args: %v", runner.lastArgs)
 	}
 
 	// 2. Drop guard interception (prev 200 -> now 3 = 98.5% drop >= 80%)
@@ -97,5 +107,27 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 	separateAsSetCust := &model.Customer{ASN: 65004, ASNV6: 65006, AsSetV4: "AS-ONLY-V4", AsSetV6: "AS-ONLY-V6"}
 	if got4, got6 := ResolveQueryTarget(separateAsSetCust, 4), ResolveQueryTarget(separateAsSetCust, 6); got4 != "AS-ONLY-V4" || got6 != "AS-ONLY-V6" {
 		t.Fatalf("expected AS-ONLY-V4 / AS-ONLY-V6 for separate AS-SETs, got %s / %s", got4, got6)
+	}
+
+	// 6. ProbeIRRdServer against local mock IRRd listener
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 32)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write([]byte("A22\nIRRd 4.4.2 (Self-Hosted)\nC\n"))
+	}()
+
+	probeMsg, err := ProbeIRRdServer(context.Background(), ln.Addr().String(), 3*time.Second)
+	if err != nil || !strings.Contains(probeMsg, "IRRd 4.4.2") {
+		t.Fatalf("expected ProbeIRRdServer to read IRRd version banner, got msg=%q err=%v", probeMsg, err)
 	}
 }

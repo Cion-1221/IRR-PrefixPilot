@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"irr-prefixpilot/internal/config"
@@ -22,7 +24,13 @@ import (
 type fakeIRRRunner struct{}
 
 func (fakeIRRRunner) Run(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
-	if len(args) > 0 && args[0] == "-6" {
+	if slices.Contains(args, "-S") {
+		return nil, []byte("unexpected -S argument"), errors.New("unexpected -S argument")
+	}
+	if !slices.Contains(args, "-h") || !slices.Contains(args, "10.20.1.50:8043") {
+		return nil, []byte("expected -h 10.20.1.50:8043"), errors.New("missing expected -h argument")
+	}
+	if slices.Contains(args, "-6") {
 		return []byte(`{"ipp_prefixes":[{"prefix":"2001:db8:100::/48","exact":true},{"prefix":"2001:db8:200::/48","exact":true}]}`), nil, nil
 	}
 	return []byte(`{"ipp_prefixes":[{"prefix":"203.0.113.0/24","exact":true},{"prefix":"198.51.100.0/22","exact":true}]}`), nil, nil
@@ -175,7 +183,14 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 		t.Fatalf("create community failed (%d): %s", commResp.Code, commResp.Body.String())
 	}
 
-	// 3. Create Customer with dedicated IPv4 ASN (136038) + IPv6 ASN (136039) and shared AS-SET entered in both fields
+	// 3. Configure custom self-hosted IRRd server in Web Settings and Create Customer
+	setIRRdResp := doReq(http.MethodPut, "/api/v1/settings", loginData.Token, map[string]string{
+		"irr_server_host": "10.20.1.50:8043",
+	})
+	if setIRRdResp.Code != http.StatusOK {
+		t.Fatalf("update irr_server_host failed (%d): %s", setIRRdResp.Code, setIRRdResp.Body.String())
+	}
+
 	custResp := doReq(http.MethodPost, "/api/v1/customers", loginData.Token, map[string]any{
 		"customer_code": "ALLCLOUD",
 		"customer_name": "AllCloud Tech Ltd.",

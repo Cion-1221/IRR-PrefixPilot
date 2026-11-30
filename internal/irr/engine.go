@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/netip"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,8 +23,8 @@ import (
 )
 
 var (
-	targetFormatRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:_-]{0,126}$`)
-	sourcesFormatRe = regexp.MustCompile(`^[A-Za-z0-9,_-]{1,255}$`)
+	targetFormatRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:_-]{0,126}$`)
+	hostFormatRe   = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,110}[A-Za-z0-9])?$`)
 )
 
 // CommandRunner abstracts subprocess execution so unit tests can mock bgpq4 deterministically.
@@ -62,9 +65,9 @@ func NewEngine(bgpq4Path string, runner CommandRunner) *Engine {
 
 // Options holds runtime IRR query parameters loaded from dynamic system_settings.
 type Options struct {
-	DefaultSources string
-	Concurrency    int
-	TimeoutSec     int
+	DefaultServer string // Optional global IRRd server host[:port] passed to bgpq4 -h ("" = bgpq4 default rr.ntt.net:43)
+	Concurrency   int
+	TimeoutSec    int
 }
 
 // FetchOutcome represents the evaluated result of a single customer + address family IRR lookup.
@@ -73,6 +76,7 @@ type FetchOutcome struct {
 	CustomerCode       string
 	AddressFamily      int
 	QueryTarget        string
+	EffectiveServer    string
 	PrefixCount        int
 	CanonicalText      string
 	SHA256             string
@@ -81,6 +85,73 @@ type FetchOutcome struct {
 	DropGuardTriggered bool   // true when drop ratio exceeds DropGuardPct (forces manual approval)
 	DurationMs         int64
 	ErrorMessage       string
+}
+
+// ValidateIRRServerHost validates and normalizes an optional IRRd server endpoint (`host` or `host:port`) for `bgpq4 -h`.
+// An empty string is valid and instructs bgpq4 to use its built-in default (`rr.ntt.net:43`).
+func ValidateIRRServerHost(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) > 128 || strings.HasPrefix(s, "-") || strings.ContainsAny(s, " \t\r\n") {
+		return "", fmt.Errorf("invalid IRRd server address %q", raw)
+	}
+	if host, portStr, err := net.SplitHostPort(s); err == nil {
+		portNum, pErr := strconv.Atoi(portStr)
+		if pErr != nil || portNum < 1 || portNum > 65535 {
+			return "", fmt.Errorf("invalid IRRd port %q (must be 1-65535)", portStr)
+		}
+		if ip, ipErr := netip.ParseAddr(host); ipErr == nil {
+			return net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(portNum)), nil
+		}
+		if hostFormatRe.MatchString(host) {
+			return net.JoinHostPort(host, strconv.Itoa(portNum)), nil
+		}
+		return "", fmt.Errorf("invalid IRRd host %q", host)
+	}
+	if ip, ipErr := netip.ParseAddr(s); ipErr == nil {
+		return ip.Unmap().String(), nil
+	}
+	if hostFormatRe.MatchString(s) {
+		return s, nil
+	}
+	return "", fmt.Errorf("invalid IRRd server address %q: expected host or host:port (e.g. rr.ntt.net, 10.20.1.50, or 10.20.1.50:8043)", raw)
+}
+
+// ProbeIRRdServer tests TCP connectivity and sends the standard IRRd `!v` version query to verify a self-hosted or public IRRd server.
+func ProbeIRRdServer(ctx context.Context, rawHost string, timeout time.Duration) (string, error) {
+	norm, err := ValidateIRRServerHost(rawHost)
+	if err != nil {
+		return "", err
+	}
+	dialAddr := "rr.ntt.net:43"
+	if norm != "" {
+		if _, _, splitErr := net.SplitHostPort(norm); splitErr == nil {
+			dialAddr = norm
+		} else {
+			dialAddr = net.JoinHostPort(norm, "43")
+		}
+	}
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", dialAddr)
+	if err != nil {
+		return "", fmt.Errorf("connect to IRRd %s failed: %w", dialAddr, err)
+	}
+	defer conn.Close()
+
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = conn.Write([]byte("!v\n"))
+	buf := make([]byte, 256)
+	n, _ := conn.Read(buf)
+	banner := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(string(buf[:n]), "\r", " "), "\n", " "))
+	if banner != "" {
+		return fmt.Sprintf("Connected to IRRd %s | %s", dialAddr, truncateStr(banner, 120)), nil
+	}
+	return fmt.Sprintf("Connected to IRRd %s (TCP port reachable)", dialAddr), nil
 }
 
 // ResolveQueryTarget determines the IRR object to query for IPv4 (af=4) or IPv6 (af=6),
@@ -130,18 +201,21 @@ func (e *Engine) FetchCustomer(
 		return out
 	}
 
-	sources := strings.TrimSpace(cust.IRRSources)
-	if sources == "" {
-		sources = strings.TrimSpace(opts.DefaultSources)
+	rawServer := strings.TrimSpace(cust.IRRServer)
+	if rawServer == "" {
+		rawServer = strings.TrimSpace(opts.DefaultServer)
 	}
-	if sources == "" {
-		sources = "APNIC,RIPE,ARIN,LACNIC,AFRINIC,RADB"
-	}
-	if !sourcesFormatRe.MatchString(sources) {
+	serverHost, srvErr := ValidateIRRServerHost(rawServer)
+	if srvErr != nil {
 		out.Status = model.FetchStatusCmdError
 		out.BlockedOverwrite = true
-		out.ErrorMessage = fmt.Sprintf("invalid IRR sources format %q", sources)
+		out.ErrorMessage = srvErr.Error()
 		return out
+	}
+	if serverHost != "" {
+		out.EffectiveServer = serverHost
+	} else {
+		out.EffectiveServer = "rr.ntt.net:43"
 	}
 
 	timeout := opts.TimeoutSec
@@ -152,15 +226,18 @@ func (e *Engine) FetchCustomer(
 	defer cancel()
 
 	var args []string
+	if serverHost != "" {
+		args = append(args, "-h", serverHost)
+	}
 	if af == 6 {
-		args = []string{"-6", "-m", "48"}
+		args = append(args, "-6", "-m", "48")
 	} else {
-		args = []string{"-4", "-m", "24"}
+		args = append(args, "-4", "-m", "24")
 	}
 	if cust.AggregateEnabled {
 		args = append(args, "-A")
 	}
-	args = append(args, "-S", sources, "-j", "-l", "ipp_prefixes", target)
+	args = append(args, "-j", "-l", "ipp_prefixes", target)
 
 	stdout, stderr, runErr := e.runner.Run(cmdCtx, e.bgpq4Path, args...)
 	out.DurationMs = time.Since(start).Milliseconds()
