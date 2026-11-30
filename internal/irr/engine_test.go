@@ -43,24 +43,25 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 	}
 	eng := NewEngine("/usr/bin/bgpq4", runner)
 
-	// 1. Normal lookup with custom self-hosted IRRd (-h 10.20.1.50:8043) and NO -S flag
+	// 1. Normal lookup with custom self-hosted IRRd (-h 10.20.1.50:8043), custom -m 28, and NO -S flag
 	cust := &model.Customer{
 		ID:                  1,
 		CustomerCode:        "ALLCLOUD",
 		ASN:                 136038,
 		AsSetV4:             "AS-ALLCLOUD",
+		MaxMaskV4:           28,
 		MaxPrefixesV4:       100,
 		DropGuardPct:        80,
 		ExtraPrefixesV4JSON: `["192.0.2.0/24"]`,
 	}
-	res := eng.FetchCustomer(context.Background(), cust, 4, 0, Options{DefaultServer: "10.20.1.50:8043"})
-	if res.Status != model.FetchStatusOK || res.PrefixCount != 3 || res.EffectiveServer != "10.20.1.50:8043" {
-		t.Fatalf("expected 3 ok prefixes via 10.20.1.50:8043, got status=%s count=%d srv=%s err=%s",
-			res.Status, res.PrefixCount, res.EffectiveServer, res.ErrorMessage)
+	res := eng.FetchCustomer(context.Background(), cust, 4, 0, Options{DefaultServer: "10.20.1.50:8043", DefaultMaxMaskV4: 24})
+	if res.Status != model.FetchStatusOK || res.PrefixCount != 3 || res.EffectiveServer != "10.20.1.50:8043" || res.EffectiveMaxMask != 28 {
+		t.Fatalf("expected 3 ok prefixes via 10.20.1.50:8043 (-m 28), got status=%s count=%d srv=%s mask=%d err=%s",
+			res.Status, res.PrefixCount, res.EffectiveServer, res.EffectiveMaxMask, res.ErrorMessage)
 	}
 	joinedArgs := strings.Join(runner.lastArgs, " ")
-	if !strings.Contains(joinedArgs, "-h 10.20.1.50:8043") || strings.Contains(joinedArgs, "-S") {
-		t.Fatalf("expected -h 10.20.1.50:8043 and no -S flag, got args: %v", runner.lastArgs)
+	if !strings.Contains(joinedArgs, "-h 10.20.1.50:8043") || !strings.Contains(joinedArgs, "-4 -m 28") || strings.Contains(joinedArgs, "-S") {
+		t.Fatalf("expected -h 10.20.1.50:8043 -4 -m 28 and no -S flag, got args: %v", runner.lastArgs)
 	}
 
 	// 2. Drop guard interception (prev 200 -> now 3 = 98.5% drop >= 80%)

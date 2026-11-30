@@ -168,9 +168,11 @@ func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]
 	settings, _ := s.repo.GetSettingsMap(ctx)
 	keep := parsePositiveInt(settings["irr_keep_revisions"], 30)
 	opts := irr.Options{
-		DefaultServer: settings["irr_server_host"],
-		Concurrency:   2,
-		TimeoutSec:    parsePositiveInt(settings["irr_cmd_timeout_sec"], 45),
+		DefaultServer:    settings["irr_server_host"],
+		DefaultMaxMaskV4: parsePositiveInt(settings["irr_max_mask_v4"], 24),
+		DefaultMaxMaskV6: parsePositiveInt(settings["irr_max_mask_v6"], 48),
+		Concurrency:      2,
+		TimeoutSec:       parsePositiveInt(settings["irr_cmd_timeout_sec"], 45),
 	}
 
 	var jobs []irr.JobSpec
@@ -317,14 +319,20 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 		prof, _ = s.repo.GetProductProfile(ctx, *req.ProductProfileID)
 	}
 
+	settings, _ := s.repo.GetSettingsMap(ctx)
+	effectiveIRRMask := irr.ResolveMaxMask(cust, af, irr.Options{
+		DefaultMaxMaskV4: parsePositiveInt(settings["irr_max_mask_v4"], 24),
+		DefaultMaxMaskV6: parsePositiveInt(settings["irr_max_mask_v6"], 48),
+	})
+
 	ls := strings.TrimSpace(req.LogicalSystem)
 	vr := strings.TrimSpace(req.RoutingInstance)
 	destTag := strings.TrimSpace(req.DestTag)
 	illegalRFL := "ILLEGAL-ROUTE"
 	lpImport, lpRTBH := 500, 600
-	minLen, maxLen := 8, 24
+	minLen, maxLen, exportMaxLen := 8, effectiveIRRMask, 24
 	if af == 6 {
-		minLen, maxLen = 16, 48
+		minLen, maxLen, exportMaxLen = 16, effectiveIRRMask, 48
 	}
 
 	if prof != nil {
@@ -341,10 +349,19 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 			lpRTBH = prof.LocalPrefRTBH
 		}
 		if af == 4 {
-			minLen, maxLen = prof.AllowLenV4Min, prof.AllowLenV4Max
+			minLen, maxLen, exportMaxLen = prof.AllowLenV4Min, prof.AllowLenV4Max, prof.AllowLenV4Max
+			if cust.MaxMaskV4 > 0 && cust.MaxMaskV4 > maxLen {
+				maxLen = cust.MaxMaskV4
+			}
 		} else {
-			minLen, maxLen = prof.AllowLenV6Min, prof.AllowLenV6Max
+			minLen, maxLen, exportMaxLen = prof.AllowLenV6Min, prof.AllowLenV6Max, prof.AllowLenV6Max
+			if cust.MaxMaskV6 > 0 && cust.MaxMaskV6 > maxLen {
+				maxLen = cust.MaxMaskV6
+			}
 		}
+	}
+	if minLen > maxLen {
+		minLen = maxLen
 	}
 
 	comms, _ := s.repo.GetCommunitiesByIDs(ctx, req.CommunityIDs)
@@ -401,6 +418,7 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 		LocalPrefRTBH:       lpRTBH,
 		AllowLenMin:         minLen,
 		AllowLenMax:         maxLen,
+		ExportAllowLenMax:   exportMaxLen,
 		Prefixes:            prefixes,
 	})
 

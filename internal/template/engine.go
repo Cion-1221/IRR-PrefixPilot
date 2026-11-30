@@ -37,6 +37,7 @@ type RenderInput struct {
 	LocalPrefRTBH       int
 	AllowLenMin         int
 	AllowLenMax         int
+	ExportAllowLenMax   int      // Optional separate outbound max mask (defaults to AllowLenMax if <= 0)
 	Prefixes            []string // canonical prefixes from bgpq4 (uses safe RFC placeholder if empty)
 }
 
@@ -281,8 +282,12 @@ func RenderJunosPeerConfig(in RenderInput) string {
 		sb.WriteString(fmt.Sprintf("%s term EXPORT-DEFAULT then accept\n", polOutPrefix))
 	}
 	if mode != "default_only" {
+		exportMax := in.ExportAllowLenMax
+		if exportMax <= 0 {
+			exportMax = in.AllowLenMax
+		}
 		sb.WriteString(fmt.Sprintf("%s term EXPORT from route-filter %s prefix-length-range /%d-/%d\n",
-			polOutPrefix, wildcardRoute, in.AllowLenMin, in.AllowLenMax))
+			polOutPrefix, wildcardRoute, in.AllowLenMin, exportMax))
 		sb.WriteString(fmt.Sprintf("%s term EXPORT then accept\n", polOutPrefix))
 	}
 	sb.WriteString(fmt.Sprintf("%s term DEF then reject\n", polOutPrefix))

@@ -222,6 +222,28 @@ onMounted(() => {
             />
           </div>
           <div class="form-field">
+            <label>Default IPv4 Max Mask (`bgpq4 -4 -m`, 1–32)</label>
+            <input
+              v-model="settingsMap.irr_max_mask_v4"
+              type="number"
+              min="1"
+              max="32"
+              class="input mono"
+              placeholder="24"
+            />
+          </div>
+          <div class="form-field">
+            <label>Default IPv6 Max Mask (`bgpq4 -6 -m`, 1–128)</label>
+            <input
+              v-model="settingsMap.irr_max_mask_v6"
+              type="number"
+              min="1"
+              max="128"
+              class="input mono"
+              placeholder="48"
+            />
+          </div>
+          <div class="form-field">
             <label>`bgpq4` Worker Pool Concurrency</label>
             <input v-model="settingsMap.irr_worker_concurrency" type="number" class="input mono" />
           </div>

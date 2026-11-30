@@ -14,6 +14,8 @@ const { notify } = useToast()
 
 const customers = ref<any[]>([])
 const busyCustId = ref<number | null>(null)
+const globalMaxMaskV4 = ref<number>(24)
+const globalMaxMaskV6 = ref<number>(48)
 
 // Customer modal
 const showCustModal = ref(false)
@@ -27,6 +29,8 @@ const custForm = ref({
   as_set_v6: '',
   irr_server: '',
   aggregate_enabled: true,
+  max_mask_v4: '' as string | number,
+  max_mask_v6: '' as string | number,
   max_prefixes_v4: 2000,
   max_prefixes_v6: 2000,
   drop_guard_pct: 80,
@@ -46,7 +50,15 @@ const toVer = ref<number>(0)
 const diffResult = ref<any>(null)
 
 async function loadCustomers() {
-  customers.value = (await apiRequest<any[]>('/customers')) || []
+  const [custs, st] = await Promise.all([
+    apiRequest<any[]>('/customers'),
+    apiRequest<{ settings: any[] }>('/settings'),
+  ])
+  customers.value = custs || []
+  const m4 = Number((st?.settings || []).find((x: any) => x.setting_key === 'irr_max_mask_v4')?.setting_value)
+  const m6 = Number((st?.settings || []).find((x: any) => x.setting_key === 'irr_max_mask_v6')?.setting_value)
+  globalMaxMaskV4.value = m4 >= 1 && m4 <= 32 ? m4 : 24
+  globalMaxMaskV6.value = m6 >= 1 && m6 <= 128 ? m6 : 48
 }
 
 function parseLinesJSON(raw: string): string {
@@ -69,6 +81,8 @@ function openNewCustomer() {
     as_set_v6: '',
     irr_server: '',
     aggregate_enabled: true,
+    max_mask_v4: '',
+    max_mask_v6: '',
     max_prefixes_v4: 2000,
     max_prefixes_v6: 2000,
     drop_guard_pct: 80,
@@ -91,6 +105,8 @@ function openEditCustomer(c: any) {
     as_set_v6: c.as_set_v6,
     irr_server: c.irr_server || '',
     aggregate_enabled: c.aggregate_enabled,
+    max_mask_v4: c.max_mask_v4 && c.max_mask_v4 > 0 ? c.max_mask_v4 : '',
+    max_mask_v6: c.max_mask_v6 && c.max_mask_v6 > 0 ? c.max_mask_v6 : '',
     max_prefixes_v4: c.max_prefixes_v4,
     max_prefixes_v6: c.max_prefixes_v6,
     drop_guard_pct: c.drop_guard_pct,
@@ -110,6 +126,8 @@ async function saveCustomer() {
       .filter(Boolean)
 
   const parsedV6ASN = Number(custForm.value.asn_v6)
+  const parsedMaskV4 = Number(custForm.value.max_mask_v4)
+  const parsedMaskV6 = Number(custForm.value.max_mask_v6)
   const payload = {
     customer_code: custForm.value.customer_code,
     customer_name: custForm.value.customer_name,
@@ -119,6 +137,8 @@ async function saveCustomer() {
     as_set_v6: custForm.value.as_set_v6.trim(),
     irr_server: custForm.value.irr_server.trim(),
     aggregate_enabled: custForm.value.aggregate_enabled,
+    max_mask_v4: Number.isFinite(parsedMaskV4) && parsedMaskV4 > 0 ? parsedMaskV4 : 0,
+    max_mask_v6: Number.isFinite(parsedMaskV6) && parsedMaskV6 > 0 ? parsedMaskV6 : 0,
     max_prefixes_v4: Number(custForm.value.max_prefixes_v4),
     max_prefixes_v6: Number(custForm.value.max_prefixes_v6),
     drop_guard_pct: Number(custForm.value.drop_guard_pct),
@@ -328,7 +348,10 @@ onMounted(loadCustomers)
             </td>
             <td class="mono" style="font-size: 12px">
               <div>v4 Max: {{ c.max_prefixes_v4 }} · v6 Max: {{ c.max_prefixes_v6 }}</div>
-              <div style="color: var(--text-muted)">DropGuard: {{ c.drop_guard_pct }}%</div>
+              <div style="color: var(--text-muted)">
+                -m: /{{ c.max_mask_v4 || globalMaxMaskV4 }} &amp; /{{ c.max_mask_v6 || globalMaxMaskV6 }} · Drop:
+                {{ c.drop_guard_pct }}%
+              </div>
             </td>
             <td>
               <span class="badge" :class="c.enabled ? 'badge-success' : 'badge-neutral'">
@@ -426,6 +449,28 @@ onMounted(loadCustomers)
                   v-model="custForm.irr_server"
                   class="input mono"
                   placeholder="Blank = inherit global IRRd (or e.g. 10.20.1.50:43)"
+                />
+              </div>
+              <div class="form-field">
+                <label>IPv4 Max Mask (`bgpq4 -4 -m`, Optional 1–32)</label>
+                <input
+                  v-model="custForm.max_mask_v4"
+                  type="number"
+                  min="1"
+                  max="32"
+                  class="input mono"
+                  :placeholder="`Blank = inherit global (-m ${globalMaxMaskV4})`"
+                />
+              </div>
+              <div class="form-field">
+                <label>IPv6 Max Mask (`bgpq4 -6 -m`, Optional 1–128)</label>
+                <input
+                  v-model="custForm.max_mask_v6"
+                  type="number"
+                  min="1"
+                  max="128"
+                  class="input mono"
+                  :placeholder="`Blank = inherit global (-m ${globalMaxMaskV6})`"
                 />
               </div>
               <div class="form-field">

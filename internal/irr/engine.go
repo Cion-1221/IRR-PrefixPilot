@@ -65,9 +65,11 @@ func NewEngine(bgpq4Path string, runner CommandRunner) *Engine {
 
 // Options holds runtime IRR query parameters loaded from dynamic system_settings.
 type Options struct {
-	DefaultServer string // Optional global IRRd server host[:port] passed to bgpq4 -h ("" = bgpq4 default rr.ntt.net:43)
-	Concurrency   int
-	TimeoutSec    int
+	DefaultServer    string // Optional global IRRd server host[:port] passed to bgpq4 -h ("" = bgpq4 default rr.ntt.net:43)
+	DefaultMaxMaskV4 int    // Default IPv4 -m mask length (1-32; fallback 24)
+	DefaultMaxMaskV6 int    // Default IPv6 -m mask length (1-128; fallback 48)
+	Concurrency      int
+	TimeoutSec       int
 }
 
 // FetchOutcome represents the evaluated result of a single customer + address family IRR lookup.
@@ -77,6 +79,7 @@ type FetchOutcome struct {
 	AddressFamily      int
 	QueryTarget        string
 	EffectiveServer    string
+	EffectiveMaxMask   int
 	PrefixCount        int
 	CanonicalText      string
 	SHA256             string
@@ -85,6 +88,27 @@ type FetchOutcome struct {
 	DropGuardTriggered bool   // true when drop ratio exceeds DropGuardPct (forces manual approval)
 	DurationMs         int64
 	ErrorMessage       string
+}
+
+// ResolveMaxMask returns the effective `bgpq4 -m` mask length for a customer and address family,
+// prioritizing per-customer overrides over global settings (defaulting to 24 for IPv4 and 48 for IPv6).
+func ResolveMaxMask(cust *model.Customer, af int, opts Options) int {
+	if af == 6 {
+		if cust != nil && cust.MaxMaskV6 >= 1 && cust.MaxMaskV6 <= 128 {
+			return cust.MaxMaskV6
+		}
+		if opts.DefaultMaxMaskV6 >= 1 && opts.DefaultMaxMaskV6 <= 128 {
+			return opts.DefaultMaxMaskV6
+		}
+		return 48
+	}
+	if cust != nil && cust.MaxMaskV4 >= 1 && cust.MaxMaskV4 <= 32 {
+		return cust.MaxMaskV4
+	}
+	if opts.DefaultMaxMaskV4 >= 1 && opts.DefaultMaxMaskV4 <= 32 {
+		return opts.DefaultMaxMaskV4
+	}
+	return 24
 }
 
 // ValidateIRRServerHost validates and normalizes an optional IRRd server endpoint (`host` or `host:port`) for `bgpq4 -h`.
@@ -225,14 +249,17 @@ func (e *Engine) FetchCustomer(
 	cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
 
+	maxMask := ResolveMaxMask(cust, af, opts)
+	out.EffectiveMaxMask = maxMask
+
 	var args []string
 	if serverHost != "" {
 		args = append(args, "-h", serverHost)
 	}
 	if af == 6 {
-		args = append(args, "-6", "-m", "48")
+		args = append(args, "-6", "-m", strconv.Itoa(maxMask))
 	} else {
-		args = append(args, "-4", "-m", "24")
+		args = append(args, "-4", "-m", strconv.Itoa(maxMask))
 	}
 	if cust.AggregateEnabled {
 		args = append(args, "-A")

@@ -31,7 +31,13 @@ func (fakeIRRRunner) Run(_ context.Context, _ string, args ...string) ([]byte, [
 		return nil, []byte("expected -h 10.20.1.50:8043"), errors.New("missing expected -h argument")
 	}
 	if slices.Contains(args, "-6") {
-		return []byte(`{"ipp_prefixes":[{"prefix":"2001:db8:100::/48","exact":true},{"prefix":"2001:db8:200::/48","exact":true}]}`), nil, nil
+		if !slices.Contains(args, "56") {
+			return nil, []byte("expected -6 -m 56 from global setting"), errors.New("missing -m 56")
+		}
+		return []byte(`{"ipp_prefixes":[{"prefix":"2001:db8:100::/48","exact":true},{"prefix":"2001:db8:200::/56","exact":true}]}`), nil, nil
+	}
+	if !slices.Contains(args, "28") {
+		return nil, []byte("expected -4 -m 28 from customer override"), errors.New("missing -m 28")
 	}
 	return []byte(`{"ipp_prefixes":[{"prefix":"203.0.113.0/24","exact":true},{"prefix":"198.51.100.0/22","exact":true}]}`), nil, nil
 }
@@ -183,9 +189,11 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 		t.Fatalf("create community failed (%d): %s", commResp.Code, commResp.Body.String())
 	}
 
-	// 3. Configure custom self-hosted IRRd server in Web Settings and Create Customer
+	// 3. Configure custom self-hosted IRRd server + default -m masks in Web Settings and Create Customer
 	setIRRdResp := doReq(http.MethodPut, "/api/v1/settings", loginData.Token, map[string]string{
 		"irr_server_host": "10.20.1.50:8043",
+		"irr_max_mask_v4": "24",
+		"irr_max_mask_v6": "56",
 	})
 	if setIRRdResp.Code != http.StatusOK {
 		t.Fatalf("update irr_server_host failed (%d): %s", setIRRdResp.Code, setIRRdResp.Body.String())
@@ -198,6 +206,7 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 		"asn_v6":        136039,
 		"as_set_v4":     "AS-ALLCLOUD",
 		"as_set_v6":     "AS-ALLCLOUD",
+		"max_mask_v4":   28,
 	})
 	if custResp.Code != http.StatusCreated {
 		t.Fatalf("create customer failed (%d): %s", custResp.Code, custResp.Body.String())

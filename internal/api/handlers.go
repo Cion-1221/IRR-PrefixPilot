@@ -461,6 +461,29 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 		updates["irr_server_host"] = normIRRd
 	}
 
+	if rawM4, hasM4 := updates["irr_max_mask_v4"]; hasM4 {
+		trimmed := strings.TrimSpace(rawM4)
+		if trimmed == "" {
+			updates["irr_max_mask_v4"] = "24"
+		} else if n, pErr := strconv.Atoi(trimmed); pErr != nil || n < 1 || n > 32 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "irr_max_mask_v4 must be between 1 and 32"})
+			return
+		} else {
+			updates["irr_max_mask_v4"] = strconv.Itoa(n)
+		}
+	}
+	if rawM6, hasM6 := updates["irr_max_mask_v6"]; hasM6 {
+		trimmed := strings.TrimSpace(rawM6)
+		if trimmed == "" {
+			updates["irr_max_mask_v6"] = "48"
+		} else if n, pErr := strconv.Atoi(trimmed); pErr != nil || n < 1 || n > 128 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "irr_max_mask_v6 must be between 1 and 128"})
+			return
+		} else {
+			updates["irr_max_mask_v6"] = strconv.Itoa(n)
+		}
+	}
+
 	if err := s.svc.Repo().UpdateSettings(ctx, updates); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -1124,6 +1147,14 @@ func (s *Server) handleCreateCustomer(c *gin.Context) {
 		return
 	}
 	item.IRRServer = normIRRd
+	if item.MaxMaskV4 < 0 || item.MaxMaskV4 > 32 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v4 must be 0 (inherit global) or 1-32"})
+		return
+	}
+	if item.MaxMaskV6 < 0 || item.MaxMaskV6 > 128 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v6 must be 0 (inherit global) or 1-128"})
+		return
+	}
 	if item.MaxPrefixesV4 <= 0 {
 		item.MaxPrefixesV4 = 2000
 	}
@@ -1164,6 +1195,14 @@ func (s *Server) handleUpdateCustomer(c *gin.Context) {
 		return
 	}
 	item.IRRServer = normIRRd
+	if item.MaxMaskV4 < 0 || item.MaxMaskV4 > 32 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v4 must be 0 (inherit global) or 1-32"})
+		return
+	}
+	if item.MaxMaskV6 < 0 || item.MaxMaskV6 > 128 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v6 must be 0 (inherit global) or 1-128"})
+		return
+	}
 	if err := s.svc.Repo().UpdateCustomer(c.Request.Context(), &item); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

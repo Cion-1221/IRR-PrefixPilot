@@ -211,6 +211,8 @@ type Customer struct {
 	AsSetV6             string    `gorm:"size:128;not null;default:''" json:"as_set_v6"`
 	IRRServer           string    `gorm:"column:irr_server;size:128;not null;default:''" json:"irr_server"` // Optional per-customer IRRd host[:port] (-h override)
 	AggregateEnabled    bool      `gorm:"not null;default:false" json:"aggregate_enabled"`
+	MaxMaskV4           int       `gorm:"column:max_mask_v4;not null;default:0" json:"max_mask_v4"` // 0 = inherit global irr_max_mask_v4 (default 24), 1-32
+	MaxMaskV6           int       `gorm:"column:max_mask_v6;not null;default:0" json:"max_mask_v6"` // 0 = inherit global irr_max_mask_v6 (default 48), 1-128
 	MaxPrefixesV4       int       `gorm:"not null;default:2000" json:"max_prefixes_v4"`
 	MaxPrefixesV6       int       `gorm:"not null;default:2000" json:"max_prefixes_v6"`
 	DropGuardPct        int       `gorm:"not null;default:80" json:"drop_guard_pct"`

@@ -92,6 +92,8 @@ func DefaultSettingsMap() []model.SystemSetting {
 		{SettingKey: "sync_timezone", SettingValue: "Asia/Hong_Kong", Description: "IANA timezone for scheduled Cron execution", UpdatedAt: now},
 		{SettingKey: "global_auto_apply_enabled", SettingValue: "true", Description: "Master kill-switch for automatic NETCONF deployments during maintenance windows", UpdatedAt: now},
 		{SettingKey: "irr_server_host", SettingValue: "", Description: "Custom IRRd server address passed to bgpq4 -h (host or host:port); blank uses bgpq4 default rr.ntt.net:43", UpdatedAt: now},
+		{SettingKey: "irr_max_mask_v4", SettingValue: "24", Description: "Default maximum IPv4 prefix mask length passed to bgpq4 -4 -m (1-32)", UpdatedAt: now},
+		{SettingKey: "irr_max_mask_v6", SettingValue: "48", Description: "Default maximum IPv6 prefix mask length passed to bgpq4 -6 -m (1-128)", UpdatedAt: now},
 		{SettingKey: "irr_worker_concurrency", SettingValue: "6", Description: "Maximum concurrent bgpq4 worker processes", UpdatedAt: now},
 		{SettingKey: "irr_cmd_timeout_sec", SettingValue: "45", Description: "Timeout in seconds for a single bgpq4 command execution", UpdatedAt: now},
 		{SettingKey: "irr_keep_revisions", SettingValue: "30", Description: "Number of historical bgpq4 revisions retained per customer and address family", UpdatedAt: now},
