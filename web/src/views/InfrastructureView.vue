@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Save,
   ScanSearch,
+  Search,
   Server,
   Shield,
   Sliders,
@@ -21,6 +22,8 @@ import {
   Wifi,
   X,
 } from 'lucide-vue-next'
+import PaginationBar from '../components/PaginationBar.vue'
+import SearchableSelect from '../components/SearchableSelect.vue'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
@@ -63,9 +66,48 @@ const busyRouterId = ref<number | null>(null)
 const globalDefaultSourceIP = ref('')
 const savingGlobalSourceIP = ref(false)
 
-// Sub-table filters
+// Search & Filter states per tab
+const routerSearch = ref('')
+const routerHealthFilter = ref('')
+const routerPage = ref(1)
+const routerPageSize = ref(20)
+
+const lsysSearch = ref('')
 const filterRouterScopeId = ref<number>(0)
+const lsysStatusFilter = ref('')
+const lsysPage = ref(1)
+const lsysPageSize = ref(20)
+
+const vrSearch = ref('')
+const vrTypeFilter = ref('')
+const vrStatusFilter = ref('')
+const vrPage = ref(1)
+const vrPageSize = ref(20)
+
+const commSearch = ref('')
 const filterCommCategory = ref<string>('')
+const commStatusFilter = ref('')
+const commPage = ref(1)
+const commPageSize = ref(20)
+
+const profileSearch = ref('')
+const profilePage = ref(1)
+const profilePageSize = ref(20)
+
+// Modal internal filter states for large dictionaries
+const modalRouterFilter = ref('')
+const modalLSFilter = ref('')
+const modalVRFilter = ref('')
+const modalCommFilter = ref('')
+const modalCommPage = ref(1)
+const modalCommPageSize = ref(12)
+
+watch([routerSearch, routerHealthFilter], () => (routerPage.value = 1))
+watch([lsysSearch, filterRouterScopeId, lsysStatusFilter], () => (lsysPage.value = 1))
+watch([vrSearch, filterRouterScopeId, vrTypeFilter, vrStatusFilter], () => (vrPage.value = 1))
+watch([commSearch, filterCommCategory, commStatusFilter], () => (commPage.value = 1))
+watch(profileSearch, () => (profilePage.value = 1))
+watch(modalCommFilter, () => (modalCommPage.value = 1))
 
 function parseJSONArray(raw: string): any[] {
   try {
@@ -74,6 +116,18 @@ function parseJSONArray(raw: string): any[] {
   } catch {
     return []
   }
+}
+
+function slicePage<T>(list: T[], page: number, size: number): T[] {
+  const start = (Math.max(1, page) - 1) * size
+  return list.slice(start, start + size)
+}
+
+function routerHealthState(r: any): string {
+  if (!r.enabled) return 'disabled'
+  if (r.last_error) return 'error'
+  if (r.last_seen_at) return 'online'
+  return 'untested'
 }
 
 const pageMeta = computed(() => {
@@ -116,26 +170,95 @@ const pageMeta = computed(() => {
   }
 })
 
-const filteredLogicalSystems = computed(() => {
-  if (!filterRouterScopeId.value) return logicalSystems.value
-  return logicalSystems.value.filter((ls) => {
-    const ids: number[] = parseJSONArray(ls.router_ids_json)
-    return ids.length === 0 || ids.includes(filterRouterScopeId.value)
+const routerScopeSelectOptions = computed(() => [
+  { value: 0, label: `All Routers (${routers.value.length})` },
+  ...routers.value.map((r) => ({
+    value: r.id,
+    label: `${r.site_code ? `[${r.site_code}] ` : ''}${r.name}`,
+    sublabel: r.host,
+    keywords: `${r.ipt_summary || ''}`,
+  })),
+])
+
+// Filtered & Paginated Lists
+const filteredRouters = computed(() => {
+  const kw = routerSearch.value.trim().toLowerCase()
+  return routers.value.filter((r) => {
+    if (routerHealthFilter.value && routerHealthState(r) !== routerHealthFilter.value) return false
+    if (kw) {
+      const hay = `${r.name} ${r.site_code || ''} ${r.host} ${r.source_ip || ''} ${r.username} ${r.ipt_summary || ''}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
   })
 })
+const pagedRouters = computed(() => slicePage(filteredRouters.value, routerPage.value, routerPageSize.value))
+
+const filteredLogicalSystems = computed(() => {
+  const kw = lsysSearch.value.trim().toLowerCase()
+  return logicalSystems.value.filter((ls) => {
+    if (filterRouterScopeId.value) {
+      const ids: number[] = parseJSONArray(ls.router_ids_json)
+      if (ids.length > 0 && !ids.includes(filterRouterScopeId.value)) return false
+    }
+    if (lsysStatusFilter.value === 'enabled' && !ls.enabled) return false
+    if (lsysStatusFilter.value === 'disabled' && ls.enabled) return false
+    if (kw) {
+      const hay = `${ls.name} ${ls.description || ''} ${formatRouterScope(ls.router_ids_json)}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
+})
+const pagedLogicalSystems = computed(() =>
+  slicePage(filteredLogicalSystems.value, lsysPage.value, lsysPageSize.value)
+)
 
 const filteredRoutingInstances = computed(() => {
-  if (!filterRouterScopeId.value) return routingInstances.value
+  const kw = vrSearch.value.trim().toLowerCase()
   return routingInstances.value.filter((vr) => {
-    const ids: number[] = parseJSONArray(vr.router_ids_json)
-    return ids.length === 0 || ids.includes(filterRouterScopeId.value)
+    if (filterRouterScopeId.value) {
+      const ids: number[] = parseJSONArray(vr.router_ids_json)
+      if (ids.length > 0 && !ids.includes(filterRouterScopeId.value)) return false
+    }
+    if (vrTypeFilter.value && vr.instance_type !== vrTypeFilter.value) return false
+    if (vrStatusFilter.value === 'enabled' && !vr.enabled) return false
+    if (vrStatusFilter.value === 'disabled' && vr.enabled) return false
+    if (kw) {
+      const hay = `${vr.name} ${vr.parent_logical_system || 'global'} ${vr.instance_type} ${vr.description || ''} ${formatRouterScope(vr.router_ids_json)}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
   })
 })
+const pagedRoutingInstances = computed(() =>
+  slicePage(filteredRoutingInstances.value, vrPage.value, vrPageSize.value)
+)
 
 const filteredCommunities = computed(() => {
-  if (!filterCommCategory.value) return communities.value
-  return communities.value.filter((c) => c.category === filterCommCategory.value)
+  const kw = commSearch.value.trim().toLowerCase()
+  return communities.value.filter((c) => {
+    if (filterCommCategory.value && c.category !== filterCommCategory.value) return false
+    if (commStatusFilter.value === 'enabled' && !c.enabled) return false
+    if (commStatusFilter.value === 'disabled' && c.enabled) return false
+    if (kw) {
+      const hay = `${c.policy_name} ${c.community_value || ''} ${c.category} ${c.applicable_scope || ''} ${c.description || ''}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
 })
+const pagedCommunities = computed(() => slicePage(filteredCommunities.value, commPage.value, commPageSize.value))
+
+const filteredProfiles = computed(() => {
+  const kw = profileSearch.value.trim().toLowerCase()
+  if (!kw) return profiles.value
+  return profiles.value.filter((p) => {
+    const hay = `${p.code} ${p.display_name} ${p.default_logical_system || ''} ${p.default_routing_instance || ''} ${p.dest_tag || ''}`.toLowerCase()
+    return hay.includes(kw)
+  })
+})
+const pagedProfiles = computed(() => slicePage(filteredProfiles.value, profilePage.value, profilePageSize.value))
 
 // Router modal state
 const showRouterModal = ref(false)
@@ -218,22 +341,75 @@ const profileForm = ref({
 const rtbhCommunities = computed(() => communities.value.filter((c) => c.category === 'rtbh'))
 const selectableImportCommunities = computed(() => communities.value.filter((c) => c.category !== 'rtbh'))
 
-const scopeDropdownOptions = computed(() => {
-  const out: string[] = []
+const modalFilteredRouters = computed(() => {
+  const kw = modalRouterFilter.value.trim().toLowerCase()
+  if (!kw) return routers.value
+  return routers.value.filter((r) => `${r.name} ${r.site_code || ''} ${r.host}`.toLowerCase().includes(kw))
+})
+
+const modalFilteredLS = computed(() => {
+  const kw = modalLSFilter.value.trim().toLowerCase()
+  if (!kw) return logicalSystems.value
+  return logicalSystems.value.filter((ls) => `${ls.name} ${ls.description || ''}`.toLowerCase().includes(kw))
+})
+
+const modalFilteredVR = computed(() => {
+  const kw = modalVRFilter.value.trim().toLowerCase()
+  if (!kw) return routingInstances.value
+  return routingInstances.value.filter((vr) => `${vr.name} ${vr.description || ''}`.toLowerCase().includes(kw))
+})
+
+const modalFilteredImportComms = computed(() => {
+  const kw = modalCommFilter.value.trim().toLowerCase()
+  if (!kw) return selectableImportCommunities.value
+  return selectableImportCommunities.value.filter((c) =>
+    `${c.policy_name} ${c.community_value || ''} ${c.description || ''}`.toLowerCase().includes(kw)
+  )
+})
+const modalPagedImportComms = computed(() =>
+  slicePage(modalFilteredImportComms.value, modalCommPage.value, modalCommPageSize.value)
+)
+
+const scopeSelectOptions = computed(() => {
+  const out = [{ value: '', label: 'All Scopes (Global)' }]
+  const seen = new Set<string>()
   for (const ls of logicalSystems.value) {
-    if (ls.name && !out.includes(ls.name)) out.push(ls.name)
+    if (ls.name && !seen.has(ls.name)) {
+      seen.add(ls.name)
+      out.push({ value: ls.name, label: `${ls.name} (LSYS)` })
+    }
   }
   for (const vr of routingInstances.value) {
-    if (vr.name && !out.includes(vr.name)) out.push(vr.name)
+    if (vr.name && !seen.has(vr.name)) {
+      seen.add(vr.name)
+      out.push({ value: vr.name, label: `${vr.name} (VR)` })
+    }
   }
   return out
 })
 
-const profileVROptions = computed(() => {
+const lsysSelectOptions = computed(() => [
+  { value: '', label: 'Global / Root (No Logical-System)' },
+  ...logicalSystems.value.map((ls) => ({
+    value: ls.name,
+    label: ls.name,
+    sublabel: ls.description || undefined,
+  })),
+])
+
+const profileVRSelectOptions = computed(() => {
   const chosenLS = profileForm.value.default_logical_system
-  return routingInstances.value.filter(
+  const list = routingInstances.value.filter(
     (vr) => vr.enabled && (!vr.parent_logical_system || vr.parent_logical_system === chosenLS)
   )
+  return [
+    { value: '', label: 'Main Table (inet.0 / None)' },
+    ...list.map((vr) => ({
+      value: vr.name,
+      label: vr.name,
+      sublabel: vr.parent_logical_system ? `Parent: ${vr.parent_logical_system}` : vr.instance_type,
+    })),
+  ]
 })
 
 function formatRouterScope(routerIDsJSON: string): string {
@@ -281,6 +457,8 @@ async function saveGlobalSourceIP() {
 // --- Routers ---
 function openNewRouter() {
   editingRouterId.value = null
+  modalLSFilter.value = ''
+  modalVRFilter.value = ''
   routerForm.value = {
     name: '',
     site_code: '',
@@ -303,6 +481,8 @@ function openNewRouter() {
 
 function openEditRouter(r: any) {
   editingRouterId.value = r.id
+  modalLSFilter.value = ''
+  modalVRFilter.value = ''
   routerForm.value = {
     name: r.name,
     site_code: r.site_code,
@@ -414,6 +594,7 @@ async function collectRouterNow(id: number) {
 // --- Logical Systems CRUD ---
 function openNewLS() {
   editingLSId.value = null
+  modalRouterFilter.value = ''
   lsForm.value = {
     name: '',
     router_ids: filterRouterScopeId.value ? [filterRouterScopeId.value] : [],
@@ -426,6 +607,7 @@ function openNewLS() {
 
 function openEditLS(ls: any) {
   editingLSId.value = ls.id
+  modalRouterFilter.value = ''
   lsForm.value = {
     name: ls.name,
     router_ids: parseJSONArray(ls.router_ids_json),
@@ -465,6 +647,7 @@ async function removeLS(id: number) {
 // --- Routing Instances CRUD ---
 function openNewVR() {
   editingVRId.value = null
+  modalRouterFilter.value = ''
   vrForm.value = {
     name: '',
     parent_logical_system: '',
@@ -479,6 +662,7 @@ function openNewVR() {
 
 function openEditVR(vr: any) {
   editingVRId.value = vr.id
+  modalRouterFilter.value = ''
   vrForm.value = {
     name: vr.name,
     parent_logical_system: vr.parent_logical_system || '',
@@ -567,6 +751,8 @@ async function removeCommunity(id: number) {
 // --- Product Profiles CRUD ---
 function openNewProfile() {
   editingProfileId.value = null
+  modalCommFilter.value = ''
+  modalCommPage.value = 1
   profileForm.value = {
     code: '',
     display_name: '',
@@ -588,6 +774,8 @@ function openNewProfile() {
 
 function openEditProfile(p: any) {
   editingProfileId.value = p.id
+  modalCommFilter.value = ''
+  modalCommPage.value = 1
   profileForm.value = {
     code: p.code,
     display_name: p.display_name,
@@ -677,7 +865,7 @@ onMounted(loadAll)
       </div>
     </div>
 
-    <!-- SUB-NAVIGATION & CONTEXT TOOLBAR -->
+    <!-- SUB-NAVIGATION BAR -->
     <div class="filter-bar" style="justify-content: space-between">
       <div class="tabs" style="flex-wrap: wrap">
         <button class="tab-btn" :class="{ active: activeTab === 'routers' }" @click="switchTab('routers')">
@@ -702,32 +890,112 @@ onMounted(loadAll)
         </button>
       </div>
 
-      <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
-        <template v-if="activeTab === 'routers' && isAdmin">
-          <span class="filter-label">Default Source IP:</span>
+      <div v-if="activeTab === 'routers' && isAdmin" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+        <span class="filter-label">Default Source IP:</span>
+        <input
+          v-model="globalDefaultSourceIP"
+          class="input input-sm mono"
+          style="width: 195px"
+          placeholder="Auto (or e.g. 10.255.255.10)"
+        />
+        <button class="btn btn-sm" :disabled="savingGlobalSourceIP" @click="saveGlobalSourceIP">
+          <Save :size="13" />
+          <span>{{ savingGlobalSourceIP ? 'Saving...' : 'Save' }}</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- PER-TAB SEARCH & FILTER TOOLBAR -->
+    <div class="filter-bar">
+      <!-- Routers filters -->
+      <template v-if="activeTab === 'routers'">
+        <div class="search-input-wrap" style="flex: 1; max-width: 320px">
+          <Search :size="14" class="search-icon" />
           <input
-            v-model="globalDefaultSourceIP"
-            class="input input-sm mono"
-            style="width: 195px"
-            placeholder="Auto (or e.g. 10.255.255.10)"
+            v-model="routerSearch"
+            class="input input-sm"
+            placeholder="Search hostname, site, IP, source IP, IPT..."
           />
-          <button class="btn btn-sm" :disabled="savingGlobalSourceIP" @click="saveGlobalSourceIP">
-            <Save :size="13" />
-            <span>{{ savingGlobalSourceIP ? 'Saving...' : 'Save' }}</span>
-          </button>
-        </template>
-
-        <template v-if="activeTab === 'lsys' || activeTab === 'vrs'">
-          <span class="filter-label">Router Scope:</span>
-          <select v-model.number="filterRouterScopeId" class="select select-sm" style="width: auto">
-            <option :value="0">All Routers ({{ routers.length }})</option>
-            <option v-for="r in routers" :key="r.id" :value="r.id">
-              {{ r.site_code ? `[${r.site_code}] ` : '' }}{{ r.name }}
-            </option>
+        </div>
+        <div class="filter-group">
+          <span class="filter-label">Health:</span>
+          <select v-model="routerHealthFilter" class="select select-sm" style="width: auto">
+            <option value="">All Routers</option>
+            <option value="online">Online</option>
+            <option value="error">Error</option>
+            <option value="untested">Untested</option>
+            <option value="disabled">Disabled</option>
           </select>
-        </template>
+        </div>
+      </template>
 
-        <template v-if="activeTab === 'communities'">
+      <!-- Logical-Systems filters -->
+      <template v-else-if="activeTab === 'lsys'">
+        <div class="search-input-wrap" style="flex: 1; max-width: 320px">
+          <Search :size="14" class="search-icon" />
+          <input v-model="lsysSearch" class="input input-sm" placeholder="Search logical-system name or description..." />
+        </div>
+        <div class="filter-group">
+          <span class="filter-label">Router Scope:</span>
+          <SearchableSelect
+            v-model="filterRouterScopeId"
+            :options="routerScopeSelectOptions"
+            size="sm"
+            min-width="210px"
+            search-placeholder="Search router..."
+          />
+        </div>
+        <select v-model="lsysStatusFilter" class="select select-sm" style="width: auto">
+          <option value="">All Statuses</option>
+          <option value="enabled">Enabled</option>
+          <option value="disabled">Disabled</option>
+        </select>
+      </template>
+
+      <!-- Routing-Instances filters -->
+      <template v-else-if="activeTab === 'vrs'">
+        <div class="search-input-wrap" style="flex: 1; max-width: 300px">
+          <Search :size="14" class="search-icon" />
+          <input
+            v-model="vrSearch"
+            class="input input-sm"
+            placeholder="Search routing-instance, parent LSYS, description..."
+          />
+        </div>
+        <div class="filter-group">
+          <span class="filter-label">Router Scope:</span>
+          <SearchableSelect
+            v-model="filterRouterScopeId"
+            :options="routerScopeSelectOptions"
+            size="sm"
+            min-width="210px"
+            search-placeholder="Search router..."
+          />
+        </div>
+        <select v-model="vrTypeFilter" class="select select-sm mono" style="width: auto">
+          <option value="">All Instance Types</option>
+          <option value="virtual-router">virtual-router</option>
+          <option value="vrf">vrf</option>
+          <option value="forwarding">forwarding</option>
+        </select>
+        <select v-model="vrStatusFilter" class="select select-sm" style="width: auto">
+          <option value="">All Statuses</option>
+          <option value="enabled">Enabled</option>
+          <option value="disabled">Disabled</option>
+        </select>
+      </template>
+
+      <!-- Communities filters -->
+      <template v-else-if="activeTab === 'communities'">
+        <div class="search-input-wrap" style="flex: 1; max-width: 340px">
+          <Search :size="14" class="search-icon" />
+          <input
+            v-model="commSearch"
+            class="input input-sm"
+            placeholder="Search policy name, 65000:100, scope, description..."
+          />
+        </div>
+        <div class="filter-group">
           <span class="filter-label">Category:</span>
           <select v-model="filterCommCategory" class="select select-sm" style="width: auto">
             <option value="">All Categories</option>
@@ -736,13 +1004,30 @@ onMounted(loadAll)
             <option value="rtbh">rtbh</option>
             <option value="other">other</option>
           </select>
-        </template>
+        </div>
+        <select v-model="commStatusFilter" class="select select-sm" style="width: auto">
+          <option value="">All Statuses</option>
+          <option value="enabled">Enabled</option>
+          <option value="disabled">Disabled</option>
+        </select>
+      </template>
 
-        <button class="btn btn-sm" @click="loadAll">
-          <RefreshCw :size="13" />
-          <span>Refresh</span>
-        </button>
-      </div>
+      <!-- Product Profiles filters -->
+      <template v-else-if="activeTab === 'profiles'">
+        <div class="search-input-wrap" style="flex: 1; max-width: 340px">
+          <Search :size="14" class="search-icon" />
+          <input
+            v-model="profileSearch"
+            class="input input-sm"
+            placeholder="Search profile code, display name, LSYS, VR, DEST..."
+          />
+        </div>
+      </template>
+
+      <button class="btn btn-sm" @click="loadAll">
+        <RefreshCw :size="13" />
+        <span>Refresh</span>
+      </button>
     </div>
 
     <!-- TAB 1: BORDER ROUTERS -->
@@ -761,12 +1046,12 @@ onMounted(loadAll)
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!routers.length">
+            <tr v-if="!pagedRouters.length">
               <td colspan="7" class="empty-cell">
-                No border routers registered yet. Click <strong>New Border Router</strong> to add your Juniper Junos routers.
+                No border routers match your filter. Click <strong>New Border Router</strong> to register one.
               </td>
             </tr>
-            <tr v-for="r in routers" :key="r.id">
+            <tr v-for="r in pagedRouters" :key="r.id">
               <td>
                 <strong class="mono">{{ r.name }}</strong>
                 <div style="font-size: 11.5px; color: var(--text-muted)">
@@ -842,6 +1127,12 @@ onMounted(loadAll)
           </tbody>
         </table>
       </div>
+      <PaginationBar
+        v-model:page="routerPage"
+        v-model:page-size="routerPageSize"
+        :total-items="filteredRouters.length"
+        item-label="border routers"
+      />
     </div>
 
     <!-- TAB 2: LOGICAL SYSTEMS -->
@@ -859,13 +1150,13 @@ onMounted(loadAll)
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!filteredLogicalSystems.length">
+            <tr v-if="!pagedLogicalSystems.length">
               <td colspan="6" class="empty-cell">
-                No custom <code>logical-systems</code> defined yet. Click <strong>New Logical-System</strong> or use
+                No custom <code>logical-systems</code> match your filter. Click <strong>New Logical-System</strong> or use
                 <strong>Scan Dict</strong> on a Border Router.
               </td>
             </tr>
-            <tr v-for="ls in filteredLogicalSystems" :key="ls.id">
+            <tr v-for="ls in pagedLogicalSystems" :key="ls.id">
               <td class="mono">{{ ls.sort_order }}</td>
               <td><strong class="mono">{{ ls.name }}</strong></td>
               <td style="font-size: 12.5px">{{ formatRouterScope(ls.router_ids_json) }}</td>
@@ -890,6 +1181,12 @@ onMounted(loadAll)
           </tbody>
         </table>
       </div>
+      <PaginationBar
+        v-model:page="lsysPage"
+        v-model:page-size="lsysPageSize"
+        :total-items="filteredLogicalSystems.length"
+        item-label="logical-systems"
+      />
     </div>
 
     <!-- TAB 3: ROUTING INSTANCES -->
@@ -909,13 +1206,13 @@ onMounted(loadAll)
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!filteredRoutingInstances.length">
+            <tr v-if="!pagedRoutingInstances.length">
               <td colspan="8" class="empty-cell">
-                No custom <code>routing-instances</code> defined yet. Click <strong>New Routing-Instance</strong> or use
+                No custom <code>routing-instances</code> match your filter. Click <strong>New Routing-Instance</strong> or use
                 <strong>Scan Dict</strong> on a Border Router.
               </td>
             </tr>
-            <tr v-for="vr in filteredRoutingInstances" :key="vr.id">
+            <tr v-for="vr in pagedRoutingInstances" :key="vr.id">
               <td class="mono">{{ vr.sort_order }}</td>
               <td><strong class="mono">{{ vr.name }}</strong></td>
               <td><span class="badge badge-info mono">{{ vr.instance_type }}</span></td>
@@ -942,6 +1239,12 @@ onMounted(loadAll)
           </tbody>
         </table>
       </div>
+      <PaginationBar
+        v-model:page="vrPage"
+        v-model:page-size="vrPageSize"
+        :total-items="filteredRoutingInstances.length"
+        item-label="routing-instances"
+      />
     </div>
 
     <!-- TAB 4: BGP COMMUNITIES -->
@@ -961,12 +1264,12 @@ onMounted(loadAll)
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!filteredCommunities.length">
+            <tr v-if="!pagedCommunities.length">
               <td colspan="8" class="empty-cell">
-                No BGP Communities match the selected category. Click <strong>New BGP Community</strong> to add one.
+                No BGP Communities match your filter. Click <strong>New BGP Community</strong> to add one.
               </td>
             </tr>
-            <tr v-for="c in filteredCommunities" :key="c.id">
+            <tr v-for="c in pagedCommunities" :key="c.id">
               <td class="mono">{{ c.sort_order }}</td>
               <td><strong class="mono">{{ c.policy_name }}</strong></td>
               <td class="mono">{{ c.community_value || '-' }}</td>
@@ -1006,6 +1309,12 @@ onMounted(loadAll)
           </tbody>
         </table>
       </div>
+      <PaginationBar
+        v-model:page="commPage"
+        v-model:page-size="commPageSize"
+        :total-items="filteredCommunities.length"
+        item-label="BGP communities"
+      />
     </div>
 
     <!-- TAB 5: PRODUCT PROFILES -->
@@ -1025,12 +1334,12 @@ onMounted(loadAll)
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!profiles.length">
+            <tr v-if="!pagedProfiles.length">
               <td colspan="8" class="empty-cell">
-                No product profiles defined yet. Click <strong>New Product Profile</strong> to create a quick-fill preset.
+                No product profiles match your filter. Click <strong>New Product Profile</strong> to create a quick-fill preset.
               </td>
             </tr>
-            <tr v-for="p in profiles" :key="p.id">
+            <tr v-for="p in pagedProfiles" :key="p.id">
               <td><strong class="mono">{{ p.code }}</strong></td>
               <td>{{ p.display_name }}</td>
               <td class="mono">
@@ -1063,6 +1372,12 @@ onMounted(loadAll)
           </tbody>
         </table>
       </div>
+      <PaginationBar
+        v-model:page="profilePage"
+        v-model:page-size="profilePageSize"
+        :total-items="filteredProfiles.length"
+        item-label="product profiles"
+      />
     </div>
 
     <!-- ==================== MODAL 1: BORDER ROUTER ==================== -->
@@ -1197,16 +1512,22 @@ onMounted(loadAll)
 
               <div class="form-row-2">
                 <div class="form-field">
-                  <label><span>Logical-Systems on This Router</span></label>
+                  <label><span>Logical-Systems ({{ routerForm.selected_lsys.length }} selected)</span></label>
+                  <input
+                    v-if="logicalSystems.length > 5"
+                    v-model="modalLSFilter"
+                    class="input input-sm"
+                    placeholder="Filter logical-systems..."
+                  />
                   <div
                     class="card"
-                    style="padding: 10px 12px; max-height: 130px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px"
+                    style="padding: 10px 12px; max-height: 140px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px"
                   >
-                    <span v-if="!logicalSystems.length" class="field-hint">
-                      No Logical-Systems defined yet (use <strong>Scan Dict</strong> after saving or add under Logical-Systems).
+                    <span v-if="!modalFilteredLS.length" class="field-hint">
+                      No matching Logical-Systems (use <strong>Scan Dict</strong> after saving or add under Logical-Systems).
                     </span>
                     <label
-                      v-for="ls in logicalSystems"
+                      v-for="ls in modalFilteredLS"
                       :key="ls.id"
                       style="display: flex; align-items: center; gap: 8px; cursor: pointer"
                     >
@@ -1217,16 +1538,22 @@ onMounted(loadAll)
                 </div>
 
                 <div class="form-field">
-                  <label><span>Routing-Instances on This Router</span></label>
+                  <label><span>Routing-Instances ({{ routerForm.selected_vrs.length }} selected)</span></label>
+                  <input
+                    v-if="routingInstances.length > 5"
+                    v-model="modalVRFilter"
+                    class="input input-sm"
+                    placeholder="Filter routing-instances..."
+                  />
                   <div
                     class="card"
-                    style="padding: 10px 12px; max-height: 130px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px"
+                    style="padding: 10px 12px; max-height: 140px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px"
                   >
-                    <span v-if="!routingInstances.length" class="field-hint">
-                      No Routing-Instances defined yet (use <strong>Scan Dict</strong> after saving or add under Routing-Instances).
+                    <span v-if="!modalFilteredVR.length" class="field-hint">
+                      No matching Routing-Instances (use <strong>Scan Dict</strong> after saving or add under Routing-Instances).
                     </span>
                     <label
-                      v-for="vr in routingInstances"
+                      v-for="vr in modalFilteredVR"
                       :key="vr.id"
                       style="display: flex; align-items: center; gap: 8px; cursor: pointer"
                     >
@@ -1321,12 +1648,18 @@ onMounted(loadAll)
                 <span class="form-section-title">2. Applicable Border Routers</span>
                 <span class="form-section-desc">Leave unchecked for all routers</span>
               </div>
+              <input
+                v-if="routers.length > 6"
+                v-model="modalRouterFilter"
+                class="input input-sm"
+                placeholder="Search border routers..."
+              />
               <div v-if="!routers.length" class="field-hint">
                 No border routers registered yet — this Logical-System will apply globally across all templates.
               </div>
-              <div v-else class="choice-grid">
+              <div v-else class="choice-grid" style="max-height: 200px; overflow-y: auto">
                 <label
-                  v-for="r in routers"
+                  v-for="r in modalFilteredRouters"
                   :key="r.id"
                   class="choice-card"
                   :class="{ 'is-checked': lsForm.router_ids.includes(r.id) }"
@@ -1401,12 +1734,12 @@ onMounted(loadAll)
               <div class="form-row-2">
                 <div class="form-field">
                   <label><span>Parent Logical-System</span></label>
-                  <select v-model="vrForm.parent_logical_system" class="select mono">
-                    <option value="">Global / Root (No Parent LSYS)</option>
-                    <option v-for="ls in logicalSystems" :key="ls.id" :value="ls.name">
-                      {{ ls.name }}
-                    </option>
-                  </select>
+                  <SearchableSelect
+                    v-model="vrForm.parent_logical_system"
+                    :options="lsysSelectOptions"
+                    mono
+                    search-placeholder="Search logical-systems..."
+                  />
                   <span class="field-hint">Filters VR list when a Logical-System is chosen.</span>
                 </div>
                 <div class="form-field">
@@ -1427,12 +1760,18 @@ onMounted(loadAll)
                 <span class="form-section-title">2. Applicable Border Routers</span>
                 <span class="form-section-desc">Leave unchecked for all routers</span>
               </div>
+              <input
+                v-if="routers.length > 6"
+                v-model="modalRouterFilter"
+                class="input input-sm"
+                placeholder="Search border routers..."
+              />
               <div v-if="!routers.length" class="field-hint">
                 No border routers registered yet — this Routing-Instance will apply globally across all templates.
               </div>
-              <div v-else class="choice-grid">
+              <div v-else class="choice-grid" style="max-height: 200px; overflow-y: auto">
                 <label
-                  v-for="r in routers"
+                  v-for="r in modalFilteredRouters"
                   :key="r.id"
                   class="choice-card"
                   :class="{ 'is-checked': vrForm.router_ids.includes(r.id) }"
@@ -1517,10 +1856,13 @@ onMounted(loadAll)
                 </div>
                 <div class="form-field">
                   <label><span>Applicable Scope</span></label>
-                  <select v-model="commForm.applicable_scope" class="select mono">
-                    <option value="">All Scopes (Global)</option>
-                    <option v-for="sc in scopeDropdownOptions" :key="sc" :value="sc">{{ sc }}</option>
-                  </select>
+                  <SearchableSelect
+                    v-model="commForm.applicable_scope"
+                    :options="scopeSelectOptions"
+                    mono
+                    min-width="160px"
+                    search-placeholder="Search LSYS or VR..."
+                  />
                 </div>
                 <div class="form-field">
                   <label><span>Sort Weight</span></label>
@@ -1591,17 +1933,23 @@ onMounted(loadAll)
               <div class="form-row-3">
                 <div class="form-field">
                   <label><span>Default Logical-System</span></label>
-                  <select v-model="profileForm.default_logical_system" class="select mono">
-                    <option value="">Global / Root (None)</option>
-                    <option v-for="ls in logicalSystems" :key="ls.id" :value="ls.name">{{ ls.name }}</option>
-                  </select>
+                  <SearchableSelect
+                    v-model="profileForm.default_logical_system"
+                    :options="lsysSelectOptions"
+                    mono
+                    min-width="160px"
+                    search-placeholder="Search logical-systems..."
+                  />
                 </div>
                 <div class="form-field">
                   <label><span>Default Routing-Instance</span></label>
-                  <select v-model="profileForm.default_routing_instance" class="select mono">
-                    <option value="">Main Table (inet.0 / None)</option>
-                    <option v-for="vr in profileVROptions" :key="vr.id" :value="vr.name">{{ vr.name }}</option>
-                  </select>
+                  <SearchableSelect
+                    v-model="profileForm.default_routing_instance"
+                    :options="profileVRSelectOptions"
+                    mono
+                    min-width="160px"
+                    search-placeholder="Search routing-instances..."
+                  />
                 </div>
                 <div class="form-field">
                   <label><span>Interface DEST= Tag</span></label>
@@ -1659,12 +2007,20 @@ onMounted(loadAll)
                 <span class="form-section-title">3. Pre-Selected Inbound BGP Communities</span>
                 <span class="form-section-desc">{{ profileForm.default_community_ids.length }} selected</span>
               </div>
-              <div v-if="!selectableImportCommunities.length" class="field-hint">
-                No inbound BGP Communities defined yet. Add communities under <strong>Border Routers &rarr; BGP Communities</strong>.
+              <div class="search-input-wrap" style="max-width: 340px">
+                <Search :size="14" class="search-icon" />
+                <input
+                  v-model="modalCommFilter"
+                  class="input input-sm"
+                  placeholder="Search communities by name, value, description..."
+                />
+              </div>
+              <div v-if="!modalPagedImportComms.length" class="field-hint">
+                No matching inbound BGP Communities.
               </div>
               <div v-else class="choice-grid">
                 <label
-                  v-for="c in selectableImportCommunities"
+                  v-for="c in modalPagedImportComms"
                   :key="c.id"
                   class="choice-card"
                   :class="{ 'is-checked': profileForm.default_community_ids.includes(c.id) }"
@@ -1678,6 +2034,14 @@ onMounted(loadAll)
                   </span>
                 </label>
               </div>
+              <PaginationBar
+                v-if="modalFilteredImportComms.length > modalCommPageSize"
+                v-model:page="modalCommPage"
+                v-model:page-size="modalCommPageSize"
+                :page-sizes="[12, 24, 48]"
+                :total-items="modalFilteredImportComms.length"
+                item-label="communities"
+              />
             </div>
           </div>
 

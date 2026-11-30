@@ -2,25 +2,61 @@
 <script setup lang="ts">
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { AlertTriangle, CheckCircle2, Clock, RefreshCw } from 'lucide-vue-next'
+import { AlertTriangle, CheckCircle2, Clock, RefreshCw, Search } from 'lucide-vue-next'
+import PaginationBar from '../components/PaginationBar.vue'
 import { apiRequest } from '../api/client'
 
 const router = useRouter()
 const data = ref<any>(null)
+const allTasks = ref<any[]>([])
 const loading = ref(false)
 const nowTick = ref(Date.now())
 let timer: number | undefined
 
+// Activity table search & pagination
+const taskSearch = ref('')
+const taskStatusFilter = ref('')
+const taskModeFilter = ref('')
+const taskPage = ref(1)
+const taskPageSize = ref(10)
+
+watch([taskSearch, taskStatusFilter, taskModeFilter], () => {
+  taskPage.value = 1
+})
+
 async function loadDashboard() {
   loading.value = true
   try {
-    data.value = await apiRequest('/dashboard')
+    const [dash, tasks] = await Promise.all([
+      apiRequest<any>('/dashboard'),
+      apiRequest<any[]>('/tasks?limit=1000'),
+    ])
+    data.value = dash
+    allTasks.value = tasks || dash?.recent_tasks || []
   } finally {
     loading.value = false
   }
 }
+
+const filteredTasks = computed(() => {
+  const kw = taskSearch.value.trim().toLowerCase()
+  return allTasks.value.filter((t) => {
+    if (taskStatusFilter.value && t.status !== taskStatusFilter.value) return false
+    if (taskModeFilter.value && t.sync_mode !== taskModeFilter.value) return false
+    if (kw) {
+      const hay = `#${t.id} ${t.customer_code || ''} ${t.router_name || ''} ${t.logical_system || 'global'} ${t.prefix_list_name || ''} ${t.status || ''}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
+})
+
+const pagedTasks = computed(() => {
+  const start = (Math.max(1, taskPage.value) - 1) * taskPageSize.value
+  return filteredTasks.value.slice(start, start + taskPageSize.value)
+})
 
 const nextRunCountdown = computed(() => {
   const nextStr = data.value?.scheduler?.next_run_at
@@ -138,8 +174,32 @@ onBeforeUnmount(() => {
     <div class="card">
       <div class="card-header-bar">
         <div class="card-title-block">
-          <strong>Recent Synchronization &amp; Approval Activity</strong>
-          <p>Latest 20 automated or operator-approved prefix-list tasks</p>
+          <strong>Synchronization &amp; Approval Activity</strong>
+          <p>Search and paginate automated or operator-approved prefix-list execution tasks</p>
+        </div>
+
+        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+          <div class="search-input-wrap" style="width: 260px">
+            <Search :size="14" class="search-icon" />
+            <input
+              v-model="taskSearch"
+              class="input input-sm"
+              placeholder="Search customer, router, PL..."
+            />
+          </div>
+          <select v-model="taskModeFilter" class="select select-sm" style="width: auto">
+            <option value="">All Modes</option>
+            <option value="observe_only">observe_only</option>
+            <option value="manual_approve">manual_approve</option>
+            <option value="auto_apply">auto_apply</option>
+          </select>
+          <select v-model="taskStatusFilter" class="select select-sm" style="width: auto">
+            <option value="">All Statuses</option>
+            <option value="succeeded">succeeded</option>
+            <option value="pending_approval">pending_approval</option>
+            <option value="failed">failed</option>
+            <option value="rejected">rejected</option>
+          </select>
         </div>
       </div>
 
@@ -160,12 +220,12 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!data?.recent_tasks?.length">
+            <tr v-if="!pagedTasks.length">
               <td colspan="10" class="empty-cell">
-                No synchronization tasks recorded yet. Register Border Routers, Customers, and BGP Peer Templates to begin.
+                No synchronization tasks match your filter.
               </td>
             </tr>
-            <tr v-for="t in data?.recent_tasks || []" :key="t.id">
+            <tr v-for="t in pagedTasks" :key="t.id">
               <td class="mono">#{{ t.id }}</td>
               <td><strong>{{ t.customer_code || `Cust #${t.customer_id}` }}</strong></td>
               <td class="mono">{{ t.router_name || `Router #${t.router_id}` }}</td>
@@ -186,6 +246,13 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
+
+      <PaginationBar
+        v-model:page="taskPage"
+        v-model:page-size="taskPageSize"
+        :total-items="filteredTasks.length"
+        item-label="synchronization tasks"
+      />
     </div>
   </div>
 </template>

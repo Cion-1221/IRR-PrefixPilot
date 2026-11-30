@@ -2,8 +2,10 @@
 <script setup lang="ts">
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
-import { onMounted, ref } from 'vue'
-import { CalendarClock, Plus, RefreshCw, Save, Shield, Wifi, X } from 'lucide-vue-next'
+import { computed, onMounted, ref, watch } from 'vue'
+import { CalendarClock, Plus, RefreshCw, Save, Search, Shield, Wifi, X } from 'lucide-vue-next'
+import PaginationBar from '../components/PaginationBar.vue'
+import SearchableSelect from '../components/SearchableSelect.vue'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
@@ -20,17 +22,90 @@ const nextRunsPreview = ref<string[]>([])
 const savingSettings = ref(false)
 const testingIRRd = ref(false)
 
-// Logs state (Customer dropdown + keyword filter)
+// Rotating Logs state (Searchable Customer dropdown + Level + Keyword + Pagination)
 const logType = ref<'peer-sync' | 'system'>('peer-sync')
 const logCustomerCode = ref<string>('')
+const logLevelFilter = ref<string>('')
 const logKeyword = ref('')
 const logEntries = ref<any[]>([])
+const logPage = ref(1)
+const logPageSize = ref(20)
 
-// Audit & Users
+// Audit Trail state (Search + Role filter + Pagination)
 const auditLogs = ref<any[]>([])
+const auditSearch = ref('')
+const auditRoleFilter = ref('')
+const auditPage = ref(1)
+const auditPageSize = ref(20)
+
+// RBAC Users state (Search + Role/Status filter + Pagination)
 const users = ref<any[]>([])
+const userSearch = ref('')
+const userRoleFilter = ref('')
+const userStatusFilter = ref('')
+const userPage = ref(1)
+const userPageSize = ref(20)
 const showUserModal = ref(false)
 const userForm = ref({ username: '', password: '', role: 'operator' })
+
+watch([logCustomerCode, logLevelFilter, logKeyword, logType], () => {
+  logPage.value = 1
+})
+watch([auditSearch, auditRoleFilter], () => {
+  auditPage.value = 1
+})
+watch([userSearch, userRoleFilter, userStatusFilter], () => {
+  userPage.value = 1
+})
+
+function slicePage<T>(list: T[], p: number, sz: number): T[] {
+  const start = (Math.max(1, p) - 1) * sz
+  return list.slice(start, start + sz)
+}
+
+const customerLogOptions = computed(() => [
+  { value: '', label: `All Customers (${customers.value.length})` },
+  ...customers.value.map((c) => ({
+    value: c.customer_code,
+    label: `${c.customer_code} — ${c.customer_name}`,
+    sublabel: `AS${c.asn}`,
+  })),
+])
+
+const filteredLogs = computed(() => {
+  const kw = logKeyword.value.trim().toLowerCase()
+  return logEntries.value.filter((e) => {
+    if (logLevelFilter.value && e.level !== logLevelFilter.value) return false
+    if (kw && !JSON.stringify(e).toLowerCase().includes(kw)) return false
+    return true
+  })
+})
+const pagedLogs = computed(() => slicePage(filteredLogs.value, logPage.value, logPageSize.value))
+
+const filteredAuditLogs = computed(() => {
+  const kw = auditSearch.value.trim().toLowerCase()
+  return auditLogs.value.filter((a) => {
+    if (auditRoleFilter.value && a.role !== auditRoleFilter.value) return false
+    if (kw) {
+      const hay = `${a.username || ''} ${a.role || ''} ${a.action || ''} ${a.client_ip || ''} ${a.detail || ''}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
+})
+const pagedAuditLogs = computed(() => slicePage(filteredAuditLogs.value, auditPage.value, auditPageSize.value))
+
+const filteredUsers = computed(() => {
+  const kw = userSearch.value.trim().toLowerCase()
+  return users.value.filter((u) => {
+    if (userRoleFilter.value && u.role !== userRoleFilter.value) return false
+    if (userStatusFilter.value === 'enabled' && !u.enabled) return false
+    if (userStatusFilter.value === 'disabled' && u.enabled) return false
+    if (kw && !`${u.username} ${u.role}`.toLowerCase().includes(kw)) return false
+    return true
+  })
+})
+const pagedUsers = computed(() => slicePage(filteredUsers.value, userPage.value, userPageSize.value))
 
 const cronPresets = [
   { label: 'Every Hour', expr: '0 * * * *' },
@@ -102,11 +177,12 @@ async function testIRRd() {
 async function loadLogs() {
   const combined = [logCustomerCode.value, logKeyword.value.trim()].filter(Boolean).join(' ')
   const q = encodeURIComponent(combined)
-  logEntries.value = (await apiRequest<any[]>(`/logs?type=${logType.value}&limit=200&q=${q}`)) || []
+  logEntries.value = (await apiRequest<any[]>(`/logs?type=${logType.value}&limit=1000&q=${q}`)) || []
 }
 
 async function loadAudit() {
-  auditLogs.value = (await apiRequest<any[]>('/audit-logs?limit=150')) || []
+  const q = encodeURIComponent(auditSearch.value.trim())
+  auditLogs.value = (await apiRequest<any[]>(`/audit-logs?limit=1000&q=${q}`)) || []
 }
 
 async function loadUsers() {
@@ -338,7 +414,7 @@ onMounted(() => {
       </form>
     </div>
 
-    <!-- TAB 2: ROTATING LOGS (WITH CUSTOMER DROPDOWN) -->
+    <!-- TAB 2: ROTATING LOGS (SEARCHABLE CUSTOMER DROPDOWN + LEVEL + PAGINATION) -->
     <div v-if="activeTab === 'logs'" class="card">
       <div class="filter-bar" style="margin-bottom: 14px; background: var(--bg-subtle)">
         <div class="tabs">
@@ -352,24 +428,35 @@ onMounted(() => {
 
         <div class="filter-group">
           <span class="filter-label">Customer:</span>
-          <select v-model="logCustomerCode" class="select select-sm" style="width: auto" @change="loadLogs">
-            <option value="">All Customers</option>
-            <option v-for="c in customers" :key="c.id" :value="c.customer_code">
-              {{ c.customer_code }} — {{ c.customer_name }}
-            </option>
-          </select>
+          <SearchableSelect
+            v-model="logCustomerCode"
+            :options="customerLogOptions"
+            size="sm"
+            min-width="220px"
+            search-placeholder="Search customer..."
+            @change="loadLogs"
+          />
         </div>
 
-        <input
-          v-model="logKeyword"
-          class="input input-sm"
-          style="max-width: 260px"
-          placeholder="Filter trace_id, router, PL..."
-          @keyup.enter="loadLogs"
-        />
+        <select v-model="logLevelFilter" class="select select-sm" style="width: auto">
+          <option value="">All Levels</option>
+          <option value="INFO">INFO</option>
+          <option value="WARN">WARN</option>
+          <option value="ERROR">ERROR</option>
+        </select>
+
+        <div class="search-input-wrap" style="flex: 1; max-width: 280px">
+          <Search :size="14" class="search-icon" />
+          <input
+            v-model="logKeyword"
+            class="input input-sm"
+            placeholder="Search trace_id, router, PL..."
+            @keyup.enter="loadLogs"
+          />
+        </div>
         <button class="btn btn-sm" @click="loadLogs">
           <RefreshCw :size="13" />
-          <span>Search</span>
+          <span>Query Server</span>
         </button>
       </div>
 
@@ -384,10 +471,10 @@ onMounted(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!logEntries.length">
+            <tr v-if="!pagedLogs.length">
               <td colspan="4" class="empty-cell">No matching log entries.</td>
             </tr>
-            <tr v-for="(e, idx) in logEntries" :key="idx">
+            <tr v-for="(e, idx) in pagedLogs" :key="idx">
               <td class="mono" style="font-size: 12px; white-space: nowrap">{{ e.time }}</td>
               <td>
                 <span
@@ -405,10 +492,39 @@ onMounted(() => {
           </tbody>
         </table>
       </div>
+
+      <PaginationBar
+        v-model:page="logPage"
+        v-model:page-size="logPageSize"
+        :total-items="filteredLogs.length"
+        item-label="log entries"
+      />
     </div>
 
-    <!-- TAB 3: AUDIT TRAIL -->
+    <!-- TAB 3: AUDIT TRAIL (SEARCH + ROLE FILTER + PAGINATION) -->
     <div v-if="activeTab === 'audit'" class="card">
+      <div class="filter-bar" style="margin-bottom: 14px; background: var(--bg-subtle)">
+        <div class="search-input-wrap" style="flex: 1; max-width: 340px">
+          <Search :size="14" class="search-icon" />
+          <input
+            v-model="auditSearch"
+            class="input input-sm"
+            placeholder="Search user, action, client IP, or detail..."
+            @keyup.enter="loadAudit"
+          />
+        </div>
+        <select v-model="auditRoleFilter" class="select select-sm" style="width: auto">
+          <option value="">All Roles</option>
+          <option value="admin">admin</option>
+          <option value="operator">operator</option>
+          <option value="viewer">viewer</option>
+        </select>
+        <button class="btn btn-sm" @click="loadAudit">
+          <RefreshCw :size="13" />
+          <span>Refresh</span>
+        </button>
+      </div>
+
       <div class="table-wrap">
         <table class="data-table">
           <thead>
@@ -422,10 +538,10 @@ onMounted(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!auditLogs.length">
-              <td colspan="6" class="empty-cell">No audit trail records recorded yet.</td>
+            <tr v-if="!pagedAuditLogs.length">
+              <td colspan="6" class="empty-cell">No audit trail records match your filter.</td>
             </tr>
-            <tr v-for="a in auditLogs" :key="a.id">
+            <tr v-for="a in pagedAuditLogs" :key="a.id">
               <td class="mono" style="font-size: 12px">{{ new Date(a.created_at).toLocaleString() }}</td>
               <td><strong>{{ a.username }}</strong></td>
               <td><span class="badge badge-neutral">{{ a.role }}</span></td>
@@ -436,9 +552,16 @@ onMounted(() => {
           </tbody>
         </table>
       </div>
+
+      <PaginationBar
+        v-model:page="auditPage"
+        v-model:page-size="auditPageSize"
+        :total-items="filteredAuditLogs.length"
+        item-label="audit records"
+      />
     </div>
 
-    <!-- TAB 4: USERS -->
+    <!-- TAB 4: RBAC USERS (SEARCH + FILTERS + PAGINATION) -->
     <div v-if="activeTab === 'users' && isAdmin" class="card">
       <div class="card-header-bar">
         <div class="card-title-block">
@@ -450,6 +573,29 @@ onMounted(() => {
           <span>New User Account</span>
         </button>
       </div>
+
+      <div class="filter-bar" style="margin-bottom: 14px; background: var(--bg-subtle)">
+        <div class="search-input-wrap" style="flex: 1; max-width: 280px">
+          <Search :size="14" class="search-icon" />
+          <input v-model="userSearch" class="input input-sm" placeholder="Search username or role..." />
+        </div>
+        <select v-model="userRoleFilter" class="select select-sm" style="width: auto">
+          <option value="">All Roles</option>
+          <option value="admin">admin</option>
+          <option value="operator">operator</option>
+          <option value="viewer">viewer</option>
+        </select>
+        <select v-model="userStatusFilter" class="select select-sm" style="width: auto">
+          <option value="">All Statuses</option>
+          <option value="enabled">Enabled</option>
+          <option value="disabled">Disabled</option>
+        </select>
+        <button class="btn btn-sm" @click="loadUsers">
+          <RefreshCw :size="13" />
+          <span>Refresh</span>
+        </button>
+      </div>
+
       <div class="table-wrap">
         <table class="data-table">
           <thead>
@@ -462,7 +608,10 @@ onMounted(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="u in users" :key="u.id">
+            <tr v-if="!pagedUsers.length">
+              <td colspan="5" class="empty-cell">No RBAC accounts match your filter.</td>
+            </tr>
+            <tr v-for="u in pagedUsers" :key="u.id">
               <td class="mono">#{{ u.id }}</td>
               <td><strong>{{ u.username }}</strong></td>
               <td><span class="badge badge-info">{{ u.role }}</span></td>
@@ -478,6 +627,13 @@ onMounted(() => {
           </tbody>
         </table>
       </div>
+
+      <PaginationBar
+        v-model:page="userPage"
+        v-model:page-size="userPageSize"
+        :total-items="filteredUsers.length"
+        item-label="user accounts"
+      />
     </div>
 
     <!-- MODAL: CREATE RBAC USER -->

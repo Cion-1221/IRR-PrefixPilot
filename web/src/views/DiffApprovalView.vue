@@ -2,10 +2,12 @@
 <script setup lang="ts">
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { Check, RefreshCw, Send, X } from 'lucide-vue-next'
+import { Check, RefreshCw, Search, Send, X } from 'lucide-vue-next'
 import MonacoDiffViewer from '../components/MonacoDiffViewer.vue'
+import PaginationBar from '../components/PaginationBar.vue'
+import SearchableSelect from '../components/SearchableSelect.vue'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
@@ -24,20 +26,77 @@ const liveDiff = ref<any>(null)
 const loadingDiff = ref(false)
 const pushing = ref(false)
 
+// Pending queue search & pagination
+const pendingSearch = ref('')
+const pendingPage = ref(1)
+const pendingPageSize = ref(10)
+
+watch([selectedCustomerId, pendingSearch], () => {
+  pendingPage.value = 1
+})
+
 // Viewer options
 const viewFormat = ref<'cidr' | 'stanza'>('cidr')
 const sideBySide = ref(true)
 const collapseUnchanged = ref(true)
 
-const filteredPendingTasks = computed(() => {
-  if (!selectedCustomerId.value) return pendingTasks.value
-  return pendingTasks.value.filter((t) => t.customer_id === selectedCustomerId.value)
-})
+const customerOptions = computed(() => [
+  { value: 0, label: `All Customers (${customers.value.length})` },
+  ...customers.value.map((c) => ({
+    value: c.id,
+    label: `${c.customer_code} — ${c.customer_name}`,
+    sublabel: `AS${c.asn}`,
+    keywords: `AS${c.asn} ${c.asn_v6 || ''}`,
+  })),
+])
 
 const filteredPeers = computed(() => {
   if (!selectedCustomerId.value) return peers.value
   return peers.value.filter((p) => p.customer_id === selectedCustomerId.value)
 })
+
+const peerOptions = computed(() =>
+  filteredPeers.value.map((p) => ({
+    value: p.id,
+    label: `${p.customer_code} · ${p.router_name || 'Template Only'} · ${p.prefix_list_name}`,
+    sublabel: `${p.logical_system || 'Global'} · Neighbor ${p.neighbor_ip} [${p.sync_status}]`,
+    keywords: `${p.neighbor_ip} ${p.bgp_group_name}`,
+  }))
+)
+
+const filteredPendingTasks = computed(() => {
+  const kw = pendingSearch.value.trim().toLowerCase()
+  return pendingTasks.value.filter((t) => {
+    if (selectedCustomerId.value > 0 && t.customer_id !== selectedCustomerId.value) return false
+    if (kw) {
+      const hay = `#${t.id} ${t.customer_code || ''} ${t.router_name || ''} ${t.logical_system || 'global'} ${t.prefix_list_name || ''}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
+})
+
+const pagedPendingTasks = computed(() => {
+  const start = (Math.max(1, pendingPage.value) - 1) * pendingPageSize.value
+  return filteredPendingTasks.value.slice(start, start + pendingPageSize.value)
+})
+
+const isPageAllSelected = computed(
+  () =>
+    pagedPendingTasks.value.length > 0 &&
+    pagedPendingTasks.value.every((t) => selectedTaskIds.value.includes(t.id))
+)
+
+function toggleSelectPage(ev: Event) {
+  const checked = (ev.target as HTMLInputElement).checked
+  const pageIds = pagedPendingTasks.value.map((t) => t.id)
+  if (checked) {
+    const merged = new Set([...selectedTaskIds.value, ...pageIds])
+    selectedTaskIds.value = Array.from(merged)
+  } else {
+    selectedTaskIds.value = selectedTaskIds.value.filter((id) => !pageIds.includes(id))
+  }
+}
 
 const leftContent = computed(() => {
   if (!liveDiff.value) return ''
@@ -90,10 +149,10 @@ async function onCustomerFilterChange() {
 
 async function loadLiveDiff(peerId: number) {
   if (!peerId) return
-  selectedPeerId.value = peerId
+  selectedPeerId.value = Number(peerId)
   loadingDiff.value = true
   try {
-    liveDiff.value = await apiRequest(`/peers/${peerId}/live-diff`)
+    liveDiff.value = await apiRequest(`/peers/${selectedPeerId.value}/live-diff`)
   } catch (err: any) {
     notify(err.message, 'error')
   } finally {
@@ -166,73 +225,78 @@ onMounted(loadInitial)
       <div>
         <h2 class="page-title">Diff &amp; Manual Approval Console</h2>
         <p class="page-subtitle">
-          Select customer and peer via dropdown to compare live Router <code>prefix-list</code> (left) against latest <code>bgpq4</code> IRR snapshot (right)
+          Select customer and peer via searchable dropdown to compare live Router <code>prefix-list</code> (left) against latest <code>bgpq4</code> IRR snapshot (right)
         </p>
       </div>
-      <button class="btn btn-sm" @click="loadInitial">
+      <button class="btn btn-sm" :disabled="loadingDiff" @click="loadInitial">
         <RefreshCw :size="14" />
         <span>Refresh</span>
       </button>
     </div>
 
-    <!-- CUSTOMER + PEER DROPDOWN SELECTOR BAR -->
+    <!-- SEARCHABLE CUSTOMER + PEER DROPDOWN SELECTOR BAR -->
     <div class="filter-bar">
       <div class="filter-group">
         <span class="filter-label">Customer:</span>
-        <select
-          v-model.number="selectedCustomerId"
-          class="select select-sm"
-          style="min-width: 220px; width: auto"
+        <SearchableSelect
+          v-model="selectedCustomerId"
+          :options="customerOptions"
+          size="sm"
+          min-width="240px"
+          search-placeholder="Search customer code, name, ASN..."
           @change="onCustomerFilterChange"
-        >
-          <option :value="0">All Customers ({{ customers.length }})</option>
-          <option v-for="c in customers" :key="c.id" :value="c.id">
-            {{ c.customer_code }} — {{ c.customer_name }} (AS{{ c.asn }})
-          </option>
-        </select>
+        />
       </div>
 
-      <div class="filter-group" style="flex: 1; min-width: 280px">
+      <div class="filter-group" style="flex: 1; min-width: 280px; max-width: 560px">
         <span class="filter-label">Target Peer:</span>
-        <select
-          v-model.number="selectedPeerId"
-          class="select select-sm"
-          style="max-width: 480px"
-          @change="loadLiveDiff(selectedPeerId)"
-        >
-          <option :value="0" disabled>-- Select Peer to Inspect Live Diff --</option>
-          <option v-for="p in filteredPeers" :key="p.id" :value="p.id">
-            {{ p.customer_code }} &middot; {{ p.router_name || 'Template Only' }} &middot; {{ p.prefix_list_name }} [{{
-              p.sync_status
-            }}]
-          </option>
-        </select>
+        <SearchableSelect
+          v-model="selectedPeerId"
+          :options="peerOptions"
+          size="sm"
+          placeholder="-- Select Peer to Inspect Live Diff --"
+          search-placeholder="Search peer by customer, router, IP, PL..."
+          @change="loadLiveDiff($event)"
+        />
       </div>
     </div>
 
-    <!-- PENDING APPROVAL QUEUE -->
-    <div v-if="filteredPendingTasks.length" class="card">
+    <!-- PENDING APPROVAL QUEUE (SEARCHABLE & PAGINATED) -->
+    <div v-if="pendingTasks.length" class="card">
       <div class="card-header-bar">
         <div class="card-title-block">
           <strong>Pending Manual Approval Queue ({{ filteredPendingTasks.length }})</strong>
           <p>Click any ticket row to inspect its side-by-side prefix-list diff below</p>
         </div>
-        <button
-          v-if="canWrite && selectedTaskIds.length"
-          class="btn btn-success btn-sm"
-          :disabled="pushing"
-          @click="batchApproveSelected"
-        >
-          <Check :size="14" />
-          <span>Batch Approve &amp; Push ({{ selectedTaskIds.length }})</span>
-        </button>
+
+        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
+          <div class="search-input-wrap" style="width: 260px">
+            <Search :size="14" class="search-icon" />
+            <input
+              v-model="pendingSearch"
+              class="input input-sm"
+              placeholder="Search ticket, customer, router, PL..."
+            />
+          </div>
+          <button
+            v-if="canWrite && selectedTaskIds.length"
+            class="btn btn-success btn-sm"
+            :disabled="pushing"
+            @click="batchApproveSelected"
+          >
+            <Check :size="14" />
+            <span>Batch Approve &amp; Push ({{ selectedTaskIds.length }})</span>
+          </button>
+        </div>
       </div>
 
       <div class="table-wrap">
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width: 36px" />
+              <th style="width: 36px">
+                <input type="checkbox" :checked="isPageAllSelected" @change="toggleSelectPage" />
+              </th>
               <th>Ticket</th>
               <th>Customer</th>
               <th>Router</th>
@@ -243,8 +307,11 @@ onMounted(loadInitial)
             </tr>
           </thead>
           <tbody>
+            <tr v-if="!pagedPendingTasks.length">
+              <td colspan="8" class="empty-cell">No pending approval tickets match your search filter.</td>
+            </tr>
             <tr
-              v-for="t in filteredPendingTasks"
+              v-for="t in pagedPendingTasks"
               :key="t.id"
               style="cursor: pointer"
               @click="loadLiveDiff(t.peer_id)"
@@ -281,9 +348,16 @@ onMounted(loadInitial)
           </tbody>
         </table>
       </div>
+
+      <PaginationBar
+        v-model:page="pendingPage"
+        v-model:page-size="pendingPageSize"
+        :total-items="filteredPendingTasks.length"
+        item-label="pending tickets"
+      />
     </div>
 
-    <!-- DIFF EDITOR PANEL -->
+    <!-- DIFF EDITOR PANEL (MONACO VIRTUALIZED DIFF) -->
     <div v-if="liveDiff" class="card" style="display: flex; flex-direction: column; gap: 14px">
       <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px">
         <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
@@ -350,7 +424,7 @@ onMounted(loadInitial)
     </div>
 
     <div v-else class="card empty-cell">
-      Select a customer and BGP peer from the dropdown bar above to inspect live <code>prefix-list</code> diffs.
+      Select a customer and BGP peer from the searchable dropdown bar above to inspect live <code>prefix-list</code> diffs.
     </div>
   </div>
 </template>

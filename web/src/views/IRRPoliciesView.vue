@@ -2,10 +2,12 @@
 <script setup lang="ts">
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Globe, History, RefreshCw, Sliders, X } from 'lucide-vue-next'
+import { Globe, History, RefreshCw, Search, Sliders, X } from 'lucide-vue-next'
 import MonacoDiffViewer from '../components/MonacoDiffViewer.vue'
+import PaginationBar from '../components/PaginationBar.vue'
+import SearchableSelect from '../components/SearchableSelect.vue'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
@@ -18,11 +20,18 @@ const { notify } = useToast()
 const customers = ref<any[]>([])
 const filterCustomerId = ref<number>(0)
 const searchKeyword = ref('')
+const snapStatusFilter = ref('')
+const page = ref(1)
+const pageSize = ref(20)
 const busyCustId = ref<number | null>(null)
 const globalMaxMaskV4 = ref<number>(24)
 const globalMaxMaskV6 = ref<number>(48)
 
-// IRR Policy Modal (Select Customer via Dropdown)
+watch([filterCustomerId, searchKeyword, snapStatusFilter], () => {
+  page.value = 1
+})
+
+// IRR Policy Modal (Select Customer via Searchable Dropdown)
 const showPolicyModal = ref(false)
 const policyCustomerId = ref<number>(0)
 const policyForm = ref({
@@ -39,7 +48,7 @@ const policyForm = ref({
   extra_v6_lines: '',
 })
 
-// IRR History & Diff Modal
+// IRR History & Diff Modal (Diff comparison — intentionally unpaginated)
 const showHistoryModal = ref(false)
 const selectedCustomer = ref<any>(null)
 const historyAF = ref<4 | 6>(4)
@@ -48,16 +57,57 @@ const fromVer = ref<number>(0)
 const toVer = ref<number>(0)
 const diffResult = ref<any>(null)
 
+const customerFilterOptions = computed(() => [
+  { value: 0, label: `All Customers (${customers.value.length})` },
+  ...customers.value.map((c) => ({
+    value: c.id,
+    label: `${c.customer_code} — ${c.customer_name}`,
+    sublabel: c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`,
+    keywords: `AS${c.asn} ${c.asn_v6 || ''} ${c.as_set_v4 || ''} ${c.as_set_v6 || ''}`,
+  })),
+])
+
+const customerModalOptions = computed(() =>
+  customers.value.map((c) => ({
+    value: c.id,
+    label: `${c.customer_code} — ${c.customer_name}`,
+    sublabel: c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`,
+    keywords: `AS${c.asn} ${c.asn_v6 || ''} ${c.as_set_v4 || ''} ${c.as_set_v6 || ''}`,
+  }))
+)
+
+function matchesSnapFilter(c: any, f: string): boolean {
+  if (!f) return true
+  const s4 = getSnap(c, 4)
+  const s6 = getSnap(c, 6)
+  if (f === 'unqueried') return !s4 && !s6
+  if (f === 'ok') return s4?.fetch_status === 'ok' || s6?.fetch_status === 'ok'
+  if (f === 'blocked') {
+    const blocked = (s: any) =>
+      s &&
+      s.fetch_status !== 'ok' &&
+      !(s.latest_version_no === 0 && s.fetch_status === 'empty_blocked')
+    return Boolean(blocked(s4) || blocked(s6))
+  }
+  return true
+}
+
 const filteredCustomers = computed(() => {
   const kw = searchKeyword.value.trim().toLowerCase()
   return customers.value.filter((c) => {
     if (filterCustomerId.value > 0 && c.id !== filterCustomerId.value) return false
+    if (!matchesSnapFilter(c, snapStatusFilter.value)) return false
     if (kw) {
-      const hay = `${c.customer_code} ${c.customer_name} AS${c.asn} ${c.as_set_v4 || ''} ${c.as_set_v6 || ''} ${c.irr_server || ''}`.toLowerCase()
+      const hay = `${c.customer_code} ${c.customer_name} AS${c.asn} ${c.asn_v6 || ''} ${c.as_set_v4 || ''} ${c.as_set_v6 || ''} ${c.irr_server || ''}`.toLowerCase()
       if (!hay.includes(kw)) return false
     }
     return true
   })
+})
+
+const pagedCustomers = computed(() => {
+  const start = (Math.max(1, page.value) - 1) * pageSize.value
+  return filteredCustomers.value.slice(start, start + pageSize.value)
 })
 
 const selectedPolicyCustomer = computed(() => customers.value.find((c) => c.id === policyCustomerId.value) || null)
@@ -117,8 +167,8 @@ function openPolicyModal(cust?: any) {
   showPolicyModal.value = true
 }
 
-function onPolicyCustomerChange() {
-  const c = customers.value.find((item) => item.id === policyCustomerId.value)
+function onPolicyCustomerChange(val: any) {
+  const c = customers.value.find((item) => item.id === Number(val))
   if (c) populatePolicyForm(c)
 }
 
@@ -242,7 +292,7 @@ onMounted(loadData)
       <div>
         <h2 class="page-title">IRR Policies &amp; Prefix-List Snapshots</h2>
         <p class="page-subtitle">
-          Select an onboarded customer via dropdown to configure <code>AS-SET</code> objects, IRRd <code>-h</code> overrides, <code>-m</code> mask limits, safety ceilings, and query live <code>bgpq4</code> Dual-Stack snapshots
+          Select an onboarded customer via searchable dropdown to configure <code>AS-SET</code> objects, IRRd <code>-h</code> overrides, <code>-m</code> mask limits, safety ceilings, and query live <code>bgpq4</code> Dual-Stack snapshots
         </p>
       </div>
       <button v-if="canWrite" class="btn btn-primary" @click="openPolicyModal()">
@@ -254,19 +304,28 @@ onMounted(loadData)
     <div class="filter-bar">
       <div class="filter-group">
         <span class="filter-label">Customer:</span>
-        <select v-model.number="filterCustomerId" class="select select-sm" style="min-width: 240px; width: auto">
-          <option :value="0">All Customers ({{ customers.length }})</option>
-          <option v-for="c in customers" :key="c.id" :value="c.id">
-            {{ c.customer_code }} — {{ c.customer_name }} (AS{{ c.asn }})
-          </option>
-        </select>
+        <SearchableSelect
+          v-model="filterCustomerId"
+          :options="customerFilterOptions"
+          size="sm"
+          min-width="250px"
+          search-placeholder="Search customer code, name, ASN..."
+        />
       </div>
-      <input
-        v-model="searchKeyword"
-        class="input input-sm"
-        style="max-width: 260px"
-        placeholder="Filter AS-SET, IRRd host..."
-      />
+      <div class="search-input-wrap" style="flex: 1; max-width: 280px">
+        <Search :size="14" class="search-icon" />
+        <input
+          v-model="searchKeyword"
+          class="input input-sm"
+          placeholder="Search AS-SET, ASN, IRRd host..."
+        />
+      </div>
+      <select v-model="snapStatusFilter" class="select select-sm" style="width: auto">
+        <option value="">All Snapshot States</option>
+        <option value="ok">Healthy (ok)</option>
+        <option value="blocked">Safeguard / Error Blocked</option>
+        <option value="unqueried">Not Queried Yet</option>
+      </select>
       <button class="btn btn-sm" @click="loadData">
         <RefreshCw :size="13" />
         <span>Refresh</span>
@@ -287,13 +346,13 @@ onMounted(loadData)
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!filteredCustomers.length">
+            <tr v-if="!pagedCustomers.length">
               <td colspan="6" class="empty-cell">
-                No customers match your selection. Register customers in the
+                No customer IRR policies match your filter. Register customers in the
                 <a href="/customers" @click.prevent="router.push('/customers')">Customers</a> directory first.
               </td>
             </tr>
-            <tr v-for="c in filteredCustomers" :key="c.id">
+            <tr v-for="c in pagedCustomers" :key="c.id">
               <td>
                 <strong class="mono">{{ c.customer_code }}</strong>
                 <div class="mono" style="font-size: 11.5px; color: var(--text-muted)">
@@ -397,9 +456,16 @@ onMounted(loadData)
           </tbody>
         </table>
       </div>
+
+      <PaginationBar
+        v-model:page="page"
+        v-model:page-size="pageSize"
+        :total-items="filteredCustomers.length"
+        item-label="customer IRR policies"
+      />
     </div>
 
-    <!-- MODAL: CONFIGURE CUSTOMER IRR POLICY (CUSTOMER DROPDOWN) -->
+    <!-- MODAL: CONFIGURE CUSTOMER IRR POLICY (SEARCHABLE CUSTOMER DROPDOWN) -->
     <div v-if="showPolicyModal" class="modal-backdrop" @click.self="showPolicyModal = false">
       <div class="modal-panel modal-lg">
         <div class="modal-header">
@@ -410,7 +476,7 @@ onMounted(loadData)
             <div>
               <h3 class="modal-title">Configure Customer IRR (`bgpq4`) Policy</h3>
               <p class="modal-subtitle">
-                Select an existing customer from the dropdown and configure AS-SET resolution, mask bounds, and prefix ceilings
+                Search and select an existing customer from the dropdown to configure AS-SET resolution, mask bounds, and prefix ceilings
               </p>
             </div>
           </div>
@@ -438,13 +504,12 @@ onMounted(loadData)
                     + Manage Customers
                   </button>
                 </label>
-                <select v-model.number="policyCustomerId" class="select" required @change="onPolicyCustomerChange">
-                  <option v-for="c in customers" :key="c.id" :value="c.id">
-                    {{ c.customer_code }} — {{ c.customer_name }} ({{
-                      c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`
-                    }})
-                  </option>
-                </select>
+                <SearchableSelect
+                  v-model="policyCustomerId"
+                  :options="customerModalOptions"
+                  search-placeholder="Type customer code, name, or ASN..."
+                  @change="onPolicyCustomerChange"
+                />
                 <span class="field-hint">
                   Switching customer loads that customer's saved IRR configuration automatically.
                 </span>
@@ -594,7 +659,7 @@ onMounted(loadData)
       </div>
     </div>
 
-    <!-- MODAL: IRR REVISION HISTORY & DIFF -->
+    <!-- MODAL: IRR REVISION HISTORY & DIFF (VERSION DIFF COMPARISON) -->
     <div v-if="showHistoryModal" class="modal-backdrop" @click.self="showHistoryModal = false">
       <div class="modal-panel wide">
         <div class="modal-header">

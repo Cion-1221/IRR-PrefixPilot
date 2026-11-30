@@ -2,7 +2,7 @@
 <script setup lang="ts">
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Copy,
@@ -14,9 +14,12 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
   X,
 } from 'lucide-vue-next'
+import PaginationBar from '../components/PaginationBar.vue'
+import SearchableSelect from '../components/SearchableSelect.vue'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
@@ -34,7 +37,7 @@ const customers = ref<any[]>([])
 const communities = ref<any[]>([])
 const profiles = ref<any[]>([])
 
-// Filters (Customer selected via dropdown)
+// Main table filters & pagination
 const filterCustomerId = ref<number>(0)
 const filterRouterId = ref<number>(0)
 const filterLSYS = ref<string>('__ALL__')
@@ -42,6 +45,12 @@ const filterVR = ref<string>('__ALL__')
 const filterSyncMode = ref<string>('')
 const filterSyncStatus = ref<string>('')
 const searchKeyword = ref<string>('')
+const page = ref(1)
+const pageSize = ref(20)
+
+watch([filterCustomerId, filterRouterId, filterLSYS, filterVR, filterSyncMode, filterSyncStatus, searchKeyword], () => {
+  page.value = 1
+})
 
 // 4-Step Turn-Up Wizard
 const showWizard = ref(false)
@@ -50,6 +59,19 @@ const editingPeerId = ref<number | null>(null)
 const previewLoading = ref(false)
 const previewData = ref<any>(null)
 const sessionStackMode = ref<'v4' | 'v6' | 'dual'>('v4')
+
+// Wizard internal search & pagination for large router/community sets
+const wizardRouterSearch = ref('')
+const wizardRouterPage = ref(1)
+const wizardRouterPageSize = ref(12)
+
+const wizardCommSearch = ref('')
+const wizardCommCategory = ref('')
+const wizardCommPage = ref(1)
+const wizardCommPageSize = ref(12)
+
+watch(wizardRouterSearch, () => (wizardRouterPage.value = 1))
+watch([wizardCommSearch, wizardCommCategory], () => (wizardCommPage.value = 1))
 
 const wizardStepsMeta = [
   { step: 1 as const, label: 'Customer & Router' },
@@ -90,11 +112,17 @@ const form = ref({
   refresh_irr_first: true,
 })
 
-// Vault & Peer Logs Modal
+// Vault & Per-Peer Logs Modal
 const showVaultModal = ref(false)
 const activePeer = ref<any>(null)
+const loadingVaultConfig = ref(false)
 const peerLogs = ref<any[]>([])
+const peerLogSearch = ref('')
+const peerLogPage = ref(1)
+const peerLogPageSize = ref(20)
 const vaultTab = ref<'config' | 'logs'>('config')
+
+watch(peerLogSearch, () => (peerLogPage.value = 1))
 
 function parseJSONArr(raw: string): any[] {
   try {
@@ -104,6 +132,52 @@ function parseJSONArr(raw: string): any[] {
     return []
   }
 }
+
+function slicePage<T>(list: T[], p: number, sz: number): T[] {
+  const start = (Math.max(1, p) - 1) * sz
+  return list.slice(start, start + sz)
+}
+
+// Searchable dropdown options
+const customerFilterOptions = computed(() => [
+  { value: 0, label: `All Customers (${customers.value.length})` },
+  ...customers.value.map((c) => ({
+    value: c.id,
+    label: `${c.customer_code} — ${c.customer_name}`,
+    sublabel: c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`,
+    keywords: `AS${c.asn} ${c.asn_v6 || ''} ${c.as_set_v4 || ''}`,
+  })),
+])
+
+const customerWizardOptions = computed(() =>
+  customers.value.map((c) => ({
+    value: c.id,
+    label: `${c.customer_code} — ${c.customer_name}`,
+    sublabel: `${c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`} · ${
+      c.as_set_v4 || `AS${c.asn}`
+    }`,
+    keywords: `AS${c.asn} ${c.asn_v6 || ''} ${c.as_set_v4 || ''} ${c.as_set_v6 || ''}`,
+  }))
+)
+
+const routerFilterOptions = computed(() => [
+  { value: 0, label: `All Routers (${routers.value.length})` },
+  ...routers.value.map((r) => ({
+    value: r.id,
+    label: `${r.site_code ? `[${r.site_code}] ` : ''}${r.name}`,
+    sublabel: r.host,
+    keywords: r.ipt_summary || '',
+  })),
+])
+
+const profileSelectOptions = computed(() => [
+  { value: 0, label: '-- Custom Manual Selection --' },
+  ...profiles.value.map((prof) => ({
+    value: prof.id,
+    label: `${prof.code} — ${prof.display_name}`,
+    sublabel: `LS: ${prof.default_logical_system || 'Global'} · VR: ${prof.default_routing_instance || 'Main'}`,
+  })),
+])
 
 const selectableLSYSOptions = computed(() => {
   const chosenRouterIds = form.value.router_ids
@@ -125,6 +199,11 @@ const selectableLSYSOptions = computed(() => {
   }
   return names
 })
+
+const wizardLSSelectOptions = computed(() => [
+  { value: '', label: 'Global / Root (No Logical-System)' },
+  ...selectableLSYSOptions.value.map((n) => ({ value: n, label: n })),
+])
 
 const selectableVROptions = computed(() => {
   const chosenRouterIds = form.value.router_ids
@@ -149,21 +228,35 @@ const selectableVROptions = computed(() => {
   return names
 })
 
+const wizardVRSelectOptions = computed(() => [
+  { value: '', label: 'Main Routing Table (inet.0 / inet6.0)' },
+  ...selectableVROptions.value.map((n) => ({ value: n, label: n })),
+])
+
 const filterLSYSOptions = computed(() => {
   const s = new Set<string>()
   logicalSystemsDict.value.forEach((ls) => ls.name && s.add(ls.name))
   peers.value.forEach((p) => p.logical_system && s.add(p.logical_system))
-  return Array.from(s)
+  return [
+    { value: '__ALL__', label: 'All Logical-Systems' },
+    { value: '', label: 'Global (Root)' },
+    ...Array.from(s).map((ls) => ({ value: ls, label: ls })),
+  ]
 })
 
 const filterVROptions = computed(() => {
   const s = new Set<string>()
   routingInstancesDict.value.forEach((vr) => vr.name && s.add(vr.name))
   peers.value.forEach((p) => p.routing_instance && s.add(p.routing_instance))
-  return Array.from(s)
+  return [
+    { value: '__ALL__', label: 'All Routing-Instances' },
+    { value: '', label: 'Main Table (inet.0)' },
+    ...Array.from(s).map((vr) => ({ value: vr, label: vr })),
+  ]
 })
 
 const filteredPeers = computed(() => {
+  const kw = searchKeyword.value.trim().toLowerCase()
   return peers.value.filter((p) => {
     if (filterCustomerId.value > 0 && p.customer_id !== filterCustomerId.value) return false
     if (filterRouterId.value > 0 && p.router_id !== filterRouterId.value) return false
@@ -171,17 +264,51 @@ const filteredPeers = computed(() => {
     if (filterVR.value !== '__ALL__' && p.routing_instance !== filterVR.value) return false
     if (filterSyncMode.value && p.sync_mode !== filterSyncMode.value) return false
     if (filterSyncStatus.value && p.sync_status !== filterSyncStatus.value) return false
-    if (searchKeyword.value.trim()) {
-      const kw = searchKeyword.value.toLowerCase()
-      const hay = `${p.customer_code} ${p.customer_name} ${p.neighbor_ip} ${p.prefix_list_name} ${p.bgp_group_name}`.toLowerCase()
+    if (kw) {
+      const hay = `${p.customer_code} ${p.customer_name} AS${p.customer_asn} ${p.router_name || ''} ${p.neighbor_ip} ${p.local_ip_cidr || ''} ${p.prefix_list_name} ${p.bgp_group_name}`.toLowerCase()
       if (!hay.includes(kw)) return false
     }
     return true
   })
 })
 
+const pagedPeers = computed(() => slicePage(filteredPeers.value, page.value, pageSize.value))
+
 const rtbhOptions = computed(() => communities.value.filter((c) => c.category === 'rtbh' && c.enabled))
 const importCommunities = computed(() => communities.value.filter((c) => c.category !== 'rtbh' && c.enabled))
+
+const wizardFilteredRouters = computed(() => {
+  const kw = wizardRouterSearch.value.trim().toLowerCase()
+  if (!kw) return routers.value
+  return routers.value.filter((r) =>
+    `${r.name} ${r.site_code || ''} ${r.host} ${r.ipt_summary || ''}`.toLowerCase().includes(kw)
+  )
+})
+const wizardPagedRouters = computed(() =>
+  slicePage(wizardFilteredRouters.value, wizardRouterPage.value, wizardRouterPageSize.value)
+)
+
+const wizardFilteredComms = computed(() => {
+  const kw = wizardCommSearch.value.trim().toLowerCase()
+  return importCommunities.value.filter((c) => {
+    if (wizardCommCategory.value && c.category !== wizardCommCategory.value) return false
+    if (kw) {
+      const hay = `${c.policy_name} ${c.community_value || ''} ${c.description || ''}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
+})
+const wizardPagedComms = computed(() =>
+  slicePage(wizardFilteredComms.value, wizardCommPage.value, wizardCommPageSize.value)
+)
+
+const filteredPeerLogs = computed(() => {
+  const kw = peerLogSearch.value.trim().toLowerCase()
+  if (!kw) return peerLogs.value
+  return peerLogs.value.filter((e) => JSON.stringify(e).toLowerCase().includes(kw))
+})
+const pagedPeerLogs = computed(() => slicePage(filteredPeerLogs.value, peerLogPage.value, peerLogPageSize.value))
 
 async function loadAll() {
   const [p, r, ls, vr, cust, comm, prof] = await Promise.all([
@@ -208,8 +335,9 @@ async function loadAll() {
 }
 
 function applyProductProfile(profileId: number | null) {
-  form.value.product_profile_id = profileId
-  const prof = profiles.value.find((x) => x.id === profileId)
+  const normalized = profileId && profileId > 0 ? profileId : null
+  form.value.product_profile_id = normalized
+  const prof = profiles.value.find((x) => x.id === normalized)
   if (!prof) return
   form.value.logical_system = prof.default_logical_system || ''
   form.value.routing_instance = prof.default_routing_instance || ''
@@ -250,6 +378,9 @@ function openNewPeerWizard() {
   wizardStep.value = 1
   previewData.value = null
   sessionStackMode.value = 'v4'
+  wizardRouterSearch.value = ''
+  wizardCommSearch.value = ''
+  wizardCommCategory.value = ''
   const defaultCustId =
     filterCustomerId.value > 0 ? filterCustomerId.value : customers.value[0]?.id || 0
 
@@ -292,6 +423,9 @@ function openEditPeer(p: any) {
   wizardStep.value = 1
   previewData.value = null
   sessionStackMode.value = p.address_family === 6 ? 'v6' : 'v4'
+  wizardRouterSearch.value = ''
+  wizardCommSearch.value = ''
+  wizardCommCategory.value = ''
   const savedComms = parseJSONArr(p.selected_communities_json)
   form.value = {
     customer_id: p.customer_id,
@@ -392,17 +526,33 @@ function downloadPreviewConfig() {
   URL.revokeObjectURL(url)
 }
 
+async function ensurePeerConfigLoaded(p: any): Promise<string> {
+  if (p.saved_bgp_config_text) return p.saved_bgp_config_text
+  loadingVaultConfig.value = true
+  try {
+    const res = await apiRequest<{ config_text: string }>(`/peers/${p.id}/bgp-config`)
+    p.saved_bgp_config_text = res.config_text || ''
+    return p.saved_bgp_config_text
+  } finally {
+    loadingVaultConfig.value = false
+  }
+}
+
 async function openVault(p: any, tab: 'config' | 'logs' = 'config') {
   activePeer.value = p
   vaultTab.value = tab
+  peerLogSearch.value = ''
+  peerLogPage.value = 1
   showVaultModal.value = true
-  if (tab === 'logs') {
+  if (tab === 'config') {
+    await ensurePeerConfigLoaded(p)
+  } else {
     await loadPeerLogs(p.id)
   }
 }
 
 async function loadPeerLogs(peerId: number) {
-  peerLogs.value = (await apiRequest<any[]>(`/peers/${peerId}/logs?limit=150`)) || []
+  peerLogs.value = (await apiRequest<any[]>(`/peers/${peerId}/logs?limit=500`)) || []
 }
 
 async function copyText(text: string) {
@@ -410,8 +560,9 @@ async function copyText(text: string) {
   notify('Junos configuration copied to clipboard.', 'success')
 }
 
-function downloadConfig(p: any) {
-  const blob = new Blob([p.saved_bgp_config_text || ''], { type: 'text/plain;charset=utf-8' })
+async function downloadConfig(p: any) {
+  const txt = await ensurePeerConfigLoaded(p)
+  const blob = new Blob([txt || ''], { type: 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -455,7 +606,7 @@ onMounted(loadAll)
       <div>
         <h2 class="page-title">BGP Peer Templates &amp; Configuration Vault</h2>
         <p class="page-subtitle">
-          Select an onboarded customer via dropdown to render, copy, and archive hardened Junos BGP Peer <code>set</code> templates — BGP Peer configurations are displayed on the Web UI only and never pushed directly to routers
+          Select an onboarded customer via searchable dropdown to render, copy, and archive hardened Junos BGP Peer <code>set</code> templates — BGP Peer configurations are displayed on the Web UI only and never pushed directly to routers
         </p>
       </div>
       <button v-if="canWrite" class="btn btn-primary" @click="openNewPeerWizard">
@@ -464,36 +615,44 @@ onMounted(loadAll)
       </button>
     </div>
 
-    <!-- FILTER BAR (CUSTOMER DROPDOWN + ROUTER / LSYS / VR DROPDOWNS) -->
+    <!-- FILTER BAR (SEARCHABLE DROPDOWNS + KEYWORD SEARCH) -->
     <div class="filter-bar">
       <div class="filter-group">
         <span class="filter-label">Customer:</span>
-        <select v-model.number="filterCustomerId" class="select select-sm" style="min-width: 210px; width: auto">
-          <option :value="0">All Customers ({{ customers.length }})</option>
-          <option v-for="c in customers" :key="c.id" :value="c.id">
-            {{ c.customer_code }} — {{ c.customer_name }} (AS{{ c.asn }})
-          </option>
-        </select>
+        <SearchableSelect
+          v-model="filterCustomerId"
+          :options="customerFilterOptions"
+          size="sm"
+          min-width="220px"
+          search-placeholder="Search customer code, name, ASN..."
+        />
       </div>
 
-      <select v-model.number="filterRouterId" class="select select-sm" style="width: auto">
-        <option :value="0">All Routers</option>
-        <option v-for="r in routers" :key="r.id" :value="r.id">
-          {{ r.site_code ? `${r.site_code} · ` : '' }}{{ r.name }}
-        </option>
-      </select>
+      <SearchableSelect
+        v-model="filterRouterId"
+        :options="routerFilterOptions"
+        size="sm"
+        min-width="180px"
+        search-placeholder="Search router..."
+      />
 
-      <select v-model="filterLSYS" class="select select-sm mono" style="width: auto">
-        <option value="__ALL__">All Logical-Systems</option>
-        <option value="">Global (Root)</option>
-        <option v-for="ls in filterLSYSOptions" :key="ls" :value="ls">{{ ls }}</option>
-      </select>
+      <SearchableSelect
+        v-model="filterLSYS"
+        :options="filterLSYSOptions"
+        size="sm"
+        mono
+        min-width="175px"
+        search-placeholder="Search LSYS..."
+      />
 
-      <select v-model="filterVR" class="select select-sm mono" style="width: auto">
-        <option value="__ALL__">All Routing-Instances</option>
-        <option value="">Main Table (inet.0)</option>
-        <option v-for="vr in filterVROptions" :key="vr" :value="vr">{{ vr }}</option>
-      </select>
+      <SearchableSelect
+        v-model="filterVR"
+        :options="filterVROptions"
+        size="sm"
+        mono
+        min-width="175px"
+        search-placeholder="Search VR..."
+      />
 
       <select v-model="filterSyncMode" class="select select-sm" style="width: auto">
         <option value="">All Sync Modes</option>
@@ -510,12 +669,14 @@ onMounted(loadAll)
         <option value="error">error</option>
       </select>
 
-      <input
-        v-model="searchKeyword"
-        class="input input-sm"
-        style="max-width: 200px"
-        placeholder="Neighbor IP or PL..."
-      />
+      <div class="search-input-wrap" style="flex: 1; min-width: 190px; max-width: 260px">
+        <Search :size="14" class="search-icon" />
+        <input
+          v-model="searchKeyword"
+          class="input input-sm"
+          placeholder="Search IP, PL, BGP group..."
+        />
+      </div>
 
       <button class="btn btn-sm" @click="loadAll">
         <RefreshCw :size="13" />
@@ -523,7 +684,7 @@ onMounted(loadAll)
       </button>
     </div>
 
-    <!-- PEERS TABLE -->
+    <!-- PEERS TABLE + PAGINATION -->
     <div class="card">
       <div class="table-wrap">
         <table class="data-table">
@@ -540,12 +701,12 @@ onMounted(loadAll)
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!filteredPeers.length">
+            <tr v-if="!pagedPeers.length">
               <td colspan="8" class="empty-cell">
                 No BGP Peer templates match the current filters. Click <strong>New BGP Peer Template</strong> to generate one.
               </td>
             </tr>
-            <tr v-for="p in filteredPeers" :key="p.id">
+            <tr v-for="p in pagedPeers" :key="p.id">
               <td>
                 <strong class="mono">{{ p.customer_code }}</strong>
                 <div class="mono" style="font-size: 11.5px; color: var(--text-muted)">AS{{ p.customer_asn }}</div>
@@ -605,6 +766,13 @@ onMounted(loadAll)
           </tbody>
         </table>
       </div>
+
+      <PaginationBar
+        v-model:page="page"
+        v-model:page-size="pageSize"
+        :total-items="filteredPeers.length"
+        item-label="BGP peer templates"
+      />
     </div>
 
     <!-- ==================== 4-STEP PEER TURN-UP WIZARD ==================== -->
@@ -648,7 +816,7 @@ onMounted(loadAll)
         </div>
 
         <div class="modal-body">
-          <!-- STEP 1: CUSTOMER DROPDOWN & ROUTER SELECTION -->
+          <!-- STEP 1: SEARCHABLE CUSTOMER DROPDOWN & ROUTER SELECTION -->
           <template v-if="wizardStep === 1">
             <div class="form-section">
               <div class="form-section-head">
@@ -663,16 +831,11 @@ onMounted(loadAll)
               </div>
               <div class="form-field">
                 <label><span>Customer <span class="req">*</span></span></label>
-                <select v-model.number="form.customer_id" class="select">
-                  <option v-for="c in customers" :key="c.id" :value="c.id">
-                    {{ c.customer_code }} — {{ c.customer_name }} ({{
-                      c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`
-                    }}
-                    &middot; {{ c.as_set_v4 || `AS${c.asn}` }}{{
-                      c.as_set_v6 && c.as_set_v6 !== c.as_set_v4 ? ` / ${c.as_set_v6}` : ''
-                    }})
-                  </option>
-                </select>
+                <SearchableSelect
+                  v-model="form.customer_id"
+                  :options="customerWizardOptions"
+                  search-placeholder="Type customer code, name, ASN, or AS-SET..."
+                />
                 <span class="field-hint">
                   Customer ASN and IRR <code>AS-SET</code> policy are inherited automatically from the selected customer.
                 </span>
@@ -681,7 +844,9 @@ onMounted(loadAll)
 
             <div class="form-section">
               <div class="form-section-head">
-                <span class="form-section-title">2. Target Border Router(s) (Optional)</span>
+                <span class="form-section-title">
+                  2. Target Border Router(s) (Optional &middot; {{ form.router_ids.length }} selected)
+                </span>
                 <button
                   type="button"
                   class="label-link"
@@ -690,15 +855,22 @@ onMounted(loadAll)
                   + Manage Border Routers
                 </button>
               </div>
-              <span class="field-hint">
-                Leave unchecked for standalone Web-only template generation, or bind router(s) to track subsequent <code>prefix-list</code> drift.
-              </span>
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap">
+                <span class="field-hint">
+                  Leave unchecked for standalone Web-only template generation, or bind router(s) to track subsequent <code>prefix-list</code> drift.
+                </span>
+                <div v-if="routers.length > 6" class="search-input-wrap" style="width: 240px">
+                  <Search :size="13" class="search-icon" />
+                  <input v-model="wizardRouterSearch" class="input input-sm" placeholder="Search routers..." />
+                </div>
+              </div>
+
               <div v-if="!routers.length" class="card" style="padding: 12px 14px; font-size: 12.5px; color: var(--text-muted)">
                 No border routers registered yet — proceed directly to Step 2 to generate a standalone Junos BGP Peer template.
               </div>
               <div v-else class="choice-grid">
                 <label
-                  v-for="r in routers"
+                  v-for="r in wizardPagedRouters"
                   :key="r.id"
                   class="choice-card"
                   :class="{ 'is-checked': form.router_ids.includes(r.id) }"
@@ -720,6 +892,15 @@ onMounted(loadAll)
                   </span>
                 </label>
               </div>
+
+              <PaginationBar
+                v-if="wizardFilteredRouters.length > wizardRouterPageSize"
+                v-model:page="wizardRouterPage"
+                v-model:page-size="wizardRouterPageSize"
+                :page-sizes="[12, 24, 48]"
+                :total-items="wizardFilteredRouters.length"
+                item-label="routers"
+              />
             </div>
           </template>
 
@@ -743,22 +924,12 @@ onMounted(loadAll)
                       + Manage Profiles
                     </button>
                   </label>
-                  <select
-                    :value="form.product_profile_id || ''"
-                    class="select"
-                    @change="
-                      applyProductProfile(
-                        ($event.target as HTMLSelectElement).value
-                          ? Number(($event.target as HTMLSelectElement).value)
-                          : null
-                      )
-                    "
-                  >
-                    <option value="">-- Custom Manual Selection --</option>
-                    <option v-for="prof in profiles" :key="prof.id" :value="prof.id">
-                      {{ prof.code }} — {{ prof.display_name }}
-                    </option>
-                  </select>
+                  <SearchableSelect
+                    :model-value="form.product_profile_id || 0"
+                    :options="profileSelectOptions"
+                    search-placeholder="Search profile code or name..."
+                    @change="applyProductProfile(Number($event) || null)"
+                  />
                   <span class="field-hint">Optional quick-fill for LSYS, VR, DEST tag, and communities.</span>
                 </div>
 
@@ -796,12 +967,13 @@ onMounted(loadAll)
                       + Manage Logical-Systems
                     </button>
                   </label>
-                  <select v-model="form.logical_system" class="select mono" @change="onLogicalSystemChange">
-                    <option value="">Global / Root (No Logical-System)</option>
-                    <option v-for="lsName in selectableLSYSOptions" :key="lsName" :value="lsName">
-                      {{ lsName }}
-                    </option>
-                  </select>
+                  <SearchableSelect
+                    v-model="form.logical_system"
+                    :options="wizardLSSelectOptions"
+                    mono
+                    search-placeholder="Search logical-systems..."
+                    @change="onLogicalSystemChange"
+                  />
                 </div>
 
                 <div class="form-field">
@@ -815,12 +987,12 @@ onMounted(loadAll)
                       + Manage Routing-Instances
                     </button>
                   </label>
-                  <select v-model="form.routing_instance" class="select mono">
-                    <option value="">Main Routing Table (inet.0 / inet6.0)</option>
-                    <option v-for="vrName in selectableVROptions" :key="vrName" :value="vrName">
-                      {{ vrName }}
-                    </option>
-                  </select>
+                  <SearchableSelect
+                    v-model="form.routing_instance"
+                    :options="wizardVRSelectOptions"
+                    mono
+                    search-placeholder="Search routing-instances..."
+                  />
                 </div>
               </div>
             </div>
@@ -961,7 +1133,7 @@ onMounted(loadAll)
             </div>
           </template>
 
-          <!-- STEP 3: COMMUNITIES -->
+          <!-- STEP 3: COMMUNITIES (WITH SEARCH & PAGINATION) -->
           <template v-if="wizardStep === 3">
             <div class="form-section">
               <div class="form-section-head">
@@ -980,7 +1152,9 @@ onMounted(loadAll)
 
             <div class="form-section">
               <div class="form-section-head">
-                <span class="form-section-title">2. Inbound BGP Communities (`then community + &lt;NAME&gt;`)</span>
+                <span class="form-section-title">
+                  2. Inbound BGP Communities ({{ form.community_ids.length }} selected)
+                </span>
                 <button
                   type="button"
                   class="label-link"
@@ -989,9 +1163,30 @@ onMounted(loadAll)
                   + Manage BGP Communities
                 </button>
               </div>
-              <div class="choice-grid">
+
+              <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
+                <div class="search-input-wrap" style="flex: 1; max-width: 320px">
+                  <Search :size="14" class="search-icon" />
+                  <input
+                    v-model="wizardCommSearch"
+                    class="input input-sm"
+                    placeholder="Search policy name, value, description..."
+                  />
+                </div>
+                <select v-model="wizardCommCategory" class="select select-sm" style="width: auto">
+                  <option value="">All Categories</option>
+                  <option value="ipt_advert">ipt_advert</option>
+                  <option value="customer_tag">customer_tag</option>
+                  <option value="other">other</option>
+                </select>
+              </div>
+
+              <div v-if="!wizardPagedComms.length" class="field-hint">
+                No BGP Communities match the current search filter.
+              </div>
+              <div v-else class="choice-grid">
                 <label
-                  v-for="c in importCommunities"
+                  v-for="c in wizardPagedComms"
                   :key="c.id"
                   class="choice-card"
                   :class="{ 'is-checked': form.community_ids.includes(c.id) }"
@@ -1005,6 +1200,15 @@ onMounted(loadAll)
                   </span>
                 </label>
               </div>
+
+              <PaginationBar
+                v-if="wizardFilteredComms.length > wizardCommPageSize"
+                v-model:page="wizardCommPage"
+                v-model:page-size="wizardCommPageSize"
+                :page-sizes="[12, 24, 48]"
+                :total-items="wizardFilteredComms.length"
+                item-label="communities"
+              />
             </div>
           </template>
 
@@ -1094,7 +1298,7 @@ onMounted(loadAll)
       </div>
     </div>
 
-    <!-- ARCHIVED BGP CONFIG VAULT & LOGS MODAL -->
+    <!-- ARCHIVED BGP CONFIG VAULT & PAGINATED LOGS MODAL -->
     <div v-if="showVaultModal && activePeer" class="modal-backdrop" @click.self="showVaultModal = false">
       <div class="modal-panel wide">
         <div class="modal-header">
@@ -1111,7 +1315,11 @@ onMounted(loadAll)
           </div>
           <div style="display: flex; gap: 8px; align-items: center">
             <div class="tabs">
-              <button class="tab-btn" :class="{ active: vaultTab === 'config' }" @click="vaultTab = 'config'">
+              <button
+                class="tab-btn"
+                :class="{ active: vaultTab === 'config' }"
+                @click="vaultTab = 'config'; ensurePeerConfigLoaded(activePeer)"
+              >
                 BGP Configuration Template
               </button>
               <button
@@ -1146,34 +1354,58 @@ onMounted(loadAll)
               </div>
             </div>
             <pre class="code-block" style="max-height: 500px; overflow-y: auto">{{
-              activePeer.saved_bgp_config_text
+              loadingVaultConfig ? 'Loading archived Junos configuration...' : activePeer.saved_bgp_config_text
             }}</pre>
           </div>
 
-          <div v-else class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Trace ID</th>
-                  <th>Event</th>
-                  <th>Prefix-List</th>
-                  <th>Detail</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-if="!peerLogs.length">
-                  <td colspan="5" class="empty-cell">No <code>peer-sync.log</code> entries recorded for this Peer yet.</td>
-                </tr>
-                <tr v-for="(entry, idx) in peerLogs" :key="idx">
-                  <td class="mono" style="font-size: 12px">{{ entry.time }}</td>
-                  <td class="mono" style="font-size: 12px">{{ entry.trace_id }}</td>
-                  <td><span class="badge badge-info">{{ entry.msg }}</span></td>
-                  <td class="mono" style="font-size: 12px">{{ entry.pl_name }}</td>
-                  <td>{{ entry.detail || entry.error || '-' }}</td>
-                </tr>
-              </tbody>
-            </table>
+          <div v-else style="display: flex; flex-direction: column; gap: 12px">
+            <div class="filter-bar" style="padding: 10px 14px; background: var(--bg-subtle)">
+              <div class="search-input-wrap" style="flex: 1; max-width: 340px">
+                <Search :size="14" class="search-icon" />
+                <input
+                  v-model="peerLogSearch"
+                  class="input input-sm"
+                  placeholder="Search trace_id, event, detail..."
+                />
+              </div>
+              <button class="btn btn-sm" @click="loadPeerLogs(activePeer.id)">
+                <RefreshCw :size="13" />
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Trace ID</th>
+                    <th>Event</th>
+                    <th>Prefix-List</th>
+                    <th>Detail</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-if="!pagedPeerLogs.length">
+                    <td colspan="5" class="empty-cell">No matching <code>peer-sync.log</code> entries for this Peer.</td>
+                  </tr>
+                  <tr v-for="(entry, idx) in pagedPeerLogs" :key="idx">
+                    <td class="mono" style="font-size: 12px">{{ entry.time }}</td>
+                    <td class="mono" style="font-size: 12px">{{ entry.trace_id }}</td>
+                    <td><span class="badge badge-info">{{ entry.msg }}</span></td>
+                    <td class="mono" style="font-size: 12px">{{ entry.pl_name }}</td>
+                    <td>{{ entry.detail || entry.error || '-' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <PaginationBar
+              v-model:page="peerLogPage"
+              v-model:page-size="peerLogPageSize"
+              :total-items="filteredPeerLogs.length"
+              item-label="log entries"
+            />
           </div>
         </div>
       </div>

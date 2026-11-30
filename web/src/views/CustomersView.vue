@@ -2,9 +2,10 @@
 <script setup lang="ts">
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { FileCode2, Globe, Pencil, Plus, RefreshCw, Trash2, Users, X } from 'lucide-vue-next'
+import { FileCode2, Globe, Pencil, Plus, RefreshCw, Search, Trash2, Users, X } from 'lucide-vue-next'
+import PaginationBar from '../components/PaginationBar.vue'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
@@ -17,6 +18,13 @@ const customers = ref<any[]>([])
 const loading = ref(false)
 const searchQuery = ref('')
 const statusFilter = ref<'' | 'enabled' | 'disabled'>('')
+const asnModeFilter = ref<'' | 'shared' | 'dual'>('')
+const page = ref(1)
+const pageSize = ref(20)
+
+watch([searchQuery, statusFilter, asnModeFilter], () => {
+  page.value = 1
+})
 
 const showCustModal = ref(false)
 const editingCustomer = ref<any | null>(null)
@@ -34,12 +42,20 @@ const filteredCustomers = computed(() => {
   return customers.value.filter((c) => {
     if (statusFilter.value === 'enabled' && !c.enabled) return false
     if (statusFilter.value === 'disabled' && c.enabled) return false
+    const isDual = Boolean(c.asn_v6 && c.asn_v6 > 0 && c.asn_v6 !== c.asn)
+    if (asnModeFilter.value === 'dual' && !isDual) return false
+    if (asnModeFilter.value === 'shared' && isDual) return false
     if (kw) {
-      const hay = `${c.customer_code} ${c.customer_name} AS${c.asn} ${c.asn_v6 || ''} ${c.remark || ''}`.toLowerCase()
+      const hay = `${c.customer_code} ${c.customer_name} AS${c.asn} ${c.asn} ${c.asn_v6 || ''} ${c.remark || ''}`.toLowerCase()
       if (!hay.includes(kw)) return false
     }
     return true
   })
+})
+
+const pagedCustomers = computed(() => {
+  const start = (Math.max(1, page.value) - 1) * pageSize.value
+  return filteredCustomers.value.slice(start, start + pageSize.value)
 })
 
 const enabledCount = computed(() => customers.value.filter((c) => c.enabled).length)
@@ -161,7 +177,7 @@ onMounted(loadCustomers)
       <div>
         <h2 class="page-title">Customers Directory</h2>
         <p class="page-subtitle">
-          Centralized master registry for downstream BGP customers and Autonomous System Numbers — referenced via dropdown selection across IRR Policies, BGP Peer Templates, Diff Console, and Logs
+          Centralized master registry for downstream BGP customers and Autonomous System Numbers — referenced via searchable dropdowns across IRR Policies, BGP Peer Templates, Diff Console, and Logs
         </p>
       </div>
       <button v-if="canWrite" class="btn btn-primary" @click="openNewCustomer">
@@ -189,12 +205,22 @@ onMounted(loadCustomers)
     </div>
 
     <div class="filter-bar">
-      <input
-        v-model="searchQuery"
-        class="input input-sm"
-        style="max-width: 280px"
-        placeholder="Search code, organization, or ASN..."
-      />
+      <div class="search-input-wrap" style="flex: 1; max-width: 340px">
+        <Search :size="14" class="search-icon" />
+        <input
+          v-model="searchQuery"
+          class="input input-sm"
+          placeholder="Search customer code, organization, ASN, remark..."
+        />
+      </div>
+      <div class="filter-group">
+        <span class="filter-label">ASN Mode:</span>
+        <select v-model="asnModeFilter" class="select select-sm" style="width: auto">
+          <option value="">All ASN Modes</option>
+          <option value="shared">Shared Dual-Stack ASN</option>
+          <option value="dual">Dedicated IPv6 ASN</option>
+        </select>
+      </div>
       <div class="filter-group">
         <span class="filter-label">Status:</span>
         <select v-model="statusFilter" class="select select-sm" style="width: auto">
@@ -224,12 +250,12 @@ onMounted(loadCustomers)
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!filteredCustomers.length">
+            <tr v-if="!pagedCustomers.length">
               <td colspan="7" class="empty-cell">
                 No customer records match your filter. Click <strong>New Customer</strong> to register a downstream customer.
               </td>
             </tr>
-            <tr v-for="c in filteredCustomers" :key="c.id">
+            <tr v-for="c in pagedCustomers" :key="c.id">
               <td>
                 <strong class="mono" style="font-size: 13.5px">{{ c.customer_code }}</strong>
               </td>
@@ -284,6 +310,13 @@ onMounted(loadCustomers)
           </tbody>
         </table>
       </div>
+
+      <PaginationBar
+        v-model:page="page"
+        v-model:page-size="pageSize"
+        :total-items="filteredCustomers.length"
+        item-label="customers"
+      />
     </div>
 
     <!-- MODAL: CREATE / EDIT CUSTOMER -->

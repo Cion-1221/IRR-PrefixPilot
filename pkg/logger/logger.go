@@ -339,13 +339,13 @@ func (m *Manager) Close() error {
 type LogEntry map[string]any
 
 // QueryLogs reads recent structured JSON log entries from `<logType>.log` (and recent archives if needed),
-// optionally filtering by peerID or keyword, returning newest entries first.
+// optionally filtering by peerID or multi-token keywords, returning newest entries first.
 func (m *Manager) QueryLogs(logType string, peerID uint64, keyword string, limit int) ([]LogEntry, error) {
 	if limit <= 0 {
-		limit = 100
+		limit = 200
 	}
-	if limit > 1000 {
-		limit = 1000
+	if limit > 5000 {
+		limit = 5000
 	}
 	baseName := "peer-sync"
 	if logType == "system" {
@@ -353,11 +353,11 @@ func (m *Manager) QueryLogs(logType string, peerID uint64, keyword string, limit
 	}
 
 	files := m.collectLogFilesNewestFirst(baseName)
-	keywordLower := strings.ToLower(strings.TrimSpace(keyword))
+	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(keyword)))
 	var results []LogEntry
 
 	for _, filePath := range files {
-		entries, err := readMatchingEntriesFromFile(filePath, peerID, keywordLower)
+		entries, err := readMatchingEntriesFromFile(filePath, peerID, tokens)
 		if err != nil {
 			continue
 		}
@@ -397,7 +397,7 @@ func (m *Manager) collectLogFilesNewestFirst(baseName string) []string {
 	return out
 }
 
-func readMatchingEntriesFromFile(path string, peerID uint64, keywordLower string) ([]LogEntry, error) {
+func readMatchingEntriesFromFile(path string, peerID uint64, tokens []string) ([]LogEntry, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -422,8 +422,18 @@ func readMatchingEntriesFromFile(path string, peerID uint64, keywordLower string
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if keywordLower != "" && !strings.Contains(strings.ToLower(line), keywordLower) {
-			continue
+		if len(tokens) > 0 {
+			lineLower := strings.ToLower(line)
+			allMatch := true
+			for _, tok := range tokens {
+				if !strings.Contains(lineLower, tok) {
+					allMatch = false
+					break
+				}
+			}
+			if !allMatch {
+				continue
+			}
 		}
 		var entry LogEntry
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {

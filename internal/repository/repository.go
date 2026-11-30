@@ -1012,7 +1012,10 @@ func (r *Repository) GetSyncTask(ctx context.Context, id uint64) (*model.SyncTas
 
 func (r *Repository) ListSyncTasks(ctx context.Context, status string, limit int) ([]model.SyncTask, error) {
 	if limit <= 0 {
-		limit = 100
+		limit = 500
+	}
+	if limit > 5000 {
+		limit = 5000
 	}
 	q := r.db.WithContext(ctx).Model(&model.SyncTask{})
 	if status != "" {
@@ -1021,6 +1024,9 @@ func (r *Repository) ListSyncTasks(ctx context.Context, status string, limit int
 	var list []model.SyncTask
 	if err := q.Order("id DESC").Limit(limit).Find(&list).Error; err != nil {
 		return nil, err
+	}
+	for i := range list {
+		list[i].ExpectedDiffText = ""
 	}
 	return r.enrichTasks(ctx, list)
 }
@@ -1082,11 +1088,23 @@ func (r *Repository) CreateAuditLog(ctx context.Context, entry *model.AuditLog) 
 	return r.db.WithContext(ctx).Create(entry).Error
 }
 
-func (r *Repository) ListAuditLogs(ctx context.Context, limit int) ([]model.AuditLog, error) {
+func (r *Repository) ListAuditLogs(ctx context.Context, keyword string, limit int) ([]model.AuditLog, error) {
 	if limit <= 0 {
-		limit = 100
+		limit = 500
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+	q := r.db.WithContext(ctx).Model(&model.AuditLog{})
+	kw := strings.TrimSpace(keyword)
+	if kw != "" {
+		like := "%" + kw + "%"
+		q = q.Where(
+			"username LIKE ? OR role LIKE ? OR action LIKE ? OR client_ip LIKE ? OR detail LIKE ?",
+			like, like, like, like, like,
+		)
 	}
 	var list []model.AuditLog
-	err := r.db.WithContext(ctx).Order("id DESC").Limit(limit).Find(&list).Error
+	err := q.Order("id DESC").Limit(limit).Find(&list).Error
 	return list, err
 }

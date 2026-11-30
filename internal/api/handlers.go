@@ -364,8 +364,8 @@ func (s *Server) handleDashboard(c *gin.Context) {
 	routers, _ := s.svc.Repo().ListRouters(ctx)
 	customers, _ := s.svc.Repo().ListCustomers(ctx)
 	peers, _ := s.svc.Repo().ListPeers(ctx, repository.PeerFilter{})
-	pendingTasks, _ := s.svc.Repo().ListSyncTasks(ctx, model.TaskStatusPendingApproval, 100)
-	recentTasks, _ := s.svc.Repo().ListSyncTasks(ctx, "", 20)
+	pendingTasks, _ := s.svc.Repo().ListSyncTasks(ctx, model.TaskStatusPendingApproval, 2000)
+	recentTasks, _ := s.svc.Repo().ListSyncTasks(ctx, "", 200)
 	settings, _ := s.svc.Repo().GetSettingsMap(ctx)
 
 	onlineRouters := 0
@@ -1312,6 +1312,11 @@ func (s *Server) handleListPeers(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	if c.Query("include_config") != "1" {
+		for i := range list {
+			list[i].SavedBGPConfigText = ""
+		}
+	}
 	c.JSON(http.StatusOK, list)
 }
 
@@ -1535,7 +1540,7 @@ func (s *Server) handleGetPeerLogs(c *gin.Context) {
 	if !ok {
 		return
 	}
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "500"))
 	entries, err := s.svc.Logs().QueryLogs("peer-sync", id, c.Query("q"), limit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -1547,7 +1552,7 @@ func (s *Server) handleGetPeerLogs(c *gin.Context) {
 // --- Approval Tasks & System Logs ---
 
 func (s *Server) handleListPendingTasks(c *gin.Context) {
-	list, err := s.svc.Repo().ListSyncTasks(c.Request.Context(), model.TaskStatusPendingApproval, 500)
+	list, err := s.svc.Repo().ListSyncTasks(c.Request.Context(), model.TaskStatusPendingApproval, 2000)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -1556,7 +1561,7 @@ func (s *Server) handleListPendingTasks(c *gin.Context) {
 }
 
 func (s *Server) handleListTasks(c *gin.Context) {
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "1000"))
 	list, err := s.svc.Repo().ListSyncTasks(c.Request.Context(), c.Query("status"), limit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -1618,7 +1623,7 @@ func (s *Server) handleBatchApproveTasks(c *gin.Context) {
 
 func (s *Server) handleQueryLogs(c *gin.Context) {
 	logType := c.DefaultQuery("type", "peer-sync")
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "150"))
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "1000"))
 	peerID, _ := strconv.ParseUint(c.Query("peer_id"), 10, 64)
 	entries, err := s.svc.Logs().QueryLogs(logType, peerID, c.Query("q"), limit)
 	if err != nil {
@@ -1629,8 +1634,8 @@ func (s *Server) handleQueryLogs(c *gin.Context) {
 }
 
 func (s *Server) handleListAuditLogs(c *gin.Context) {
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "150"))
-	list, err := s.svc.Repo().ListAuditLogs(c.Request.Context(), limit)
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "1000"))
+	list, err := s.svc.Repo().ListAuditLogs(c.Request.Context(), c.Query("q"), limit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

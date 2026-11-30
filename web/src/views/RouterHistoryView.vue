@@ -6,6 +6,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { RefreshCw, RotateCcw } from 'lucide-vue-next'
 import MonacoDiffViewer from '../components/MonacoDiffViewer.vue'
+import SearchableSelect from '../components/SearchableSelect.vue'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
@@ -25,10 +26,29 @@ const diffData = ref<any>(null)
 const displayMode = ref<'stanza' | 'cidr'>('stanza')
 const rollingBack = ref(false)
 
+const customerOptions = computed(() => [
+  { value: 0, label: `All Customers (${customers.value.length})` },
+  ...customers.value.map((c) => ({
+    value: c.id,
+    label: `${c.customer_code} — ${c.customer_name}`,
+    sublabel: `AS${c.asn}`,
+    keywords: `AS${c.asn} ${c.asn_v6 || ''}`,
+  })),
+])
+
 const filteredPeers = computed(() => {
   if (!selectedCustomerId.value) return peers.value
   return peers.value.filter((p) => p.customer_id === selectedCustomerId.value)
 })
+
+const peerOptions = computed(() =>
+  filteredPeers.value.map((p) => ({
+    value: p.id,
+    label: `${p.customer_code} · ${p.router_name || 'Template Only'} (${p.logical_system || 'Global'}) · ${p.prefix_list_name}`,
+    sublabel: `Neighbor ${p.neighbor_ip}`,
+    keywords: `${p.neighbor_ip} ${p.bgp_group_name}`,
+  }))
+)
 
 async function loadInitial() {
   const [custList, peerList] = await Promise.all([
@@ -119,7 +139,7 @@ onMounted(loadInitial)
       <div>
         <h2 class="page-title">Router Oxidized-Style Configuration History</h2>
         <p class="page-subtitle">
-          Select customer and peer via dropdown to inspect historical router <code>prefix-list</code> revisions and perform 1-click NETCONF rollbacks
+          Select customer and peer via searchable dropdown to inspect historical router <code>prefix-list</code> revisions and perform 1-click NETCONF rollbacks
         </p>
       </div>
       <button class="btn btn-sm" @click="loadInitial">
@@ -131,33 +151,26 @@ onMounted(loadInitial)
     <div class="filter-bar">
       <div class="filter-group">
         <span class="filter-label">Customer:</span>
-        <select
-          v-model.number="selectedCustomerId"
-          class="select select-sm"
-          style="min-width: 220px; width: auto"
+        <SearchableSelect
+          v-model="selectedCustomerId"
+          :options="customerOptions"
+          size="sm"
+          min-width="240px"
+          search-placeholder="Search customer code, name, ASN..."
           @change="onCustomerFilterChange"
-        >
-          <option :value="0">All Customers ({{ customers.length }})</option>
-          <option v-for="c in customers" :key="c.id" :value="c.id">
-            {{ c.customer_code }} — {{ c.customer_name }} (AS{{ c.asn }})
-          </option>
-        </select>
+        />
       </div>
 
-      <div class="filter-group" style="flex: 1; min-width: 280px">
+      <div class="filter-group" style="flex: 1; min-width: 280px; max-width: 560px">
         <span class="filter-label">Target Peer:</span>
-        <select
-          v-model.number="selectedPeerId"
-          class="select select-sm"
-          style="max-width: 480px"
+        <SearchableSelect
+          v-model="selectedPeerId"
+          :options="peerOptions"
+          size="sm"
+          placeholder="-- Select Peer --"
+          search-placeholder="Search peer by customer, router, IP, PL..."
           @change="loadRevisions"
-        >
-          <option :value="0" disabled>-- Select Peer --</option>
-          <option v-for="p in filteredPeers" :key="p.id" :value="p.id">
-            {{ p.customer_code }} &middot; {{ p.router_name || 'Template Only' }} ({{ p.logical_system || 'Global' }}) &middot;
-            {{ p.prefix_list_name }}
-          </option>
-        </select>
+        />
       </div>
     </div>
 
