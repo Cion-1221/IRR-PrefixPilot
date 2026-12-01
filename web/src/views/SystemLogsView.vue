@@ -23,11 +23,13 @@ import PaginationBar from '../components/PaginationBar.vue'
 import SearchableSelect from '../components/SearchableSelect.vue'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
+import { useTimezone } from '../composables/useTimezone'
 import { useToast } from '../composables/useToast'
 
 const route = useRoute()
 const router = useRouter()
 const { isAdmin } = useAuth()
+const { formatDateTime, setSystemTimezone } = useTimezone()
 const { notify } = useToast()
 
 type SysTab = 'settings' | 'logs' | 'audit' | 'users'
@@ -304,12 +306,13 @@ async function loadSettings() {
   schedulerStatus.value = res.scheduler || null
   const map: Record<string, string> = {}
   for (const item of res.settings || []) {
-    map[item.setting_key] = item.setting_value
+    map[item.setting_key] = item.setting_value == null ? '' : String(item.setting_value)
   }
   if (!map.irr_private_worker_concurrency) {
     map.irr_private_worker_concurrency = '24'
   }
   settingsMap.value = map
+  setSystemTimezone(res.scheduler?.timezone || map.sync_timezone)
   await previewCron()
 }
 
@@ -335,11 +338,17 @@ async function previewCron() {
 async function saveSettings() {
   savingSettings.value = true
   try {
+    const normalizedPayload: Record<string, string> = {}
+    for (const [k, v] of Object.entries(settingsMap.value)) {
+      normalizedPayload[k] = v == null ? '' : String(v)
+    }
     const res = await apiRequest<{ scheduler: any }>('/settings', {
       method: 'PUT',
-      body: JSON.stringify(settingsMap.value),
+      body: JSON.stringify(normalizedPayload),
     })
+    settingsMap.value = normalizedPayload
     schedulerStatus.value = res.scheduler || schedulerStatus.value
+    setSystemTimezone(res.scheduler?.timezone || normalizedPayload.sync_timezone)
     notify('Dynamic settings hot-reloaded without service restart.', 'success')
     await previewCron()
   } catch (err: any) {
@@ -746,7 +755,7 @@ onMounted(() => {
                   </span>
                 </td>
                 <td class="mono" style="font-size: 12px; white-space: nowrap">
-                  {{ new Date(r.started_at).toLocaleString() }}
+                  {{ formatDateTime(r.started_at) }}
                 </td>
                 <td class="mono">{{ formatDuration(r.duration_ms) }}</td>
                 <td class="mono" style="font-size: 12px">
@@ -857,7 +866,7 @@ onMounted(() => {
               <td colspan="4" class="empty-cell">No matching log entries.</td>
             </tr>
             <tr v-for="(e, idx) in pagedLogs" :key="idx">
-              <td class="mono" style="font-size: 12px; white-space: nowrap">{{ e.time }}</td>
+              <td class="mono" style="font-size: 12px; white-space: nowrap">{{ formatDateTime(e.time) }}</td>
               <td>
                 <span
                   class="badge"
@@ -924,7 +933,7 @@ onMounted(() => {
               <td colspan="6" class="empty-cell">No audit trail records match your filter.</td>
             </tr>
             <tr v-for="a in pagedAuditLogs" :key="a.id">
-              <td class="mono" style="font-size: 12px">{{ new Date(a.created_at).toLocaleString() }}</td>
+              <td class="mono" style="font-size: 12px; white-space: nowrap">{{ formatDateTime(a.created_at) }}</td>
               <td><strong>{{ a.username }}</strong></td>
               <td><span class="badge badge-neutral">{{ a.role }}</span></td>
               <td class="mono">{{ a.action }}</td>
@@ -991,8 +1000,8 @@ onMounted(() => {
                   {{ u.enabled ? 'Enabled' : 'Disabled' }}
                 </span>
               </td>
-              <td style="font-size: 12px; color: var(--text-muted)">
-                {{ u.last_login_at ? new Date(u.last_login_at).toLocaleString() : 'Never' }}
+              <td class="mono" style="font-size: 12px; color: var(--text-muted); white-space: nowrap">
+                {{ u.last_login_at ? formatDateTime(u.last_login_at) : 'Never' }}
               </td>
             </tr>
           </tbody>

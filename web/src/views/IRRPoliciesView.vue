@@ -10,11 +10,13 @@ import PaginationBar from '../components/PaginationBar.vue'
 import SearchableSelect from '../components/SearchableSelect.vue'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
+import { useTimezone } from '../composables/useTimezone'
 import { useToast } from '../composables/useToast'
 
 const route = useRoute()
 const router = useRouter()
 const { canWrite } = useAuth()
+const { formatDateTime, setSystemTimezone } = useTimezone()
 const { notify } = useToast()
 
 const customers = ref<any[]>([])
@@ -122,9 +124,15 @@ const selectedPolicyCustomer = computed(() => customers.value.find((c) => c.id =
 async function loadData() {
   const [custs, st] = await Promise.all([
     apiRequest<any[]>('/customers'),
-    apiRequest<{ settings: any[] }>('/settings'),
+    apiRequest<{ settings: any[]; scheduler?: any }>('/settings'),
   ])
   customers.value = custs || []
+  const tz =
+    st?.scheduler?.timezone ||
+    (st?.settings || []).find((x: any) => x.setting_key === 'sync_timezone')?.setting_value
+  if (tz) {
+    setSystemTimezone(tz)
+  }
   const m4 = Number((st?.settings || []).find((x: any) => x.setting_key === 'irr_max_mask_v4')?.setting_value)
   const m6 = Number((st?.settings || []).find((x: any) => x.setting_key === 'irr_max_mask_v6')?.setting_value)
   globalMaxMaskV4.value = m4 >= 1 && m4 <= 32 ? m4 : 24
@@ -284,11 +292,6 @@ async function compareRevisions() {
 
 function getSnap(c: any, af: number) {
   return (c.snapshots || []).find((s: any) => s.address_family === af)
-}
-
-function formatDateTime(ts?: string | null): string {
-  if (!ts) return 'Never'
-  return new Date(ts).toLocaleString()
 }
 
 function resolveCustomerTarget(c: any, af: 4 | 6): string {
@@ -811,7 +814,7 @@ onMounted(loadData)
                 <span class="filter-label">From:</span>
                 <select v-model.number="fromVer" class="select select-sm" style="width: auto" @change="compareRevisions">
                   <option v-for="r in revisions" :key="r.id" :value="r.version_no">
-                    v{{ r.version_no }} ({{ r.prefix_count }} pfxs &middot; {{ new Date(r.created_at).toLocaleString() }})
+                    v{{ r.version_no }} ({{ r.prefix_count }} pfxs &middot; {{ formatDateTime(r.created_at) }})
                   </option>
                 </select>
               </div>

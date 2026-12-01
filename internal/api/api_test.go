@@ -189,11 +189,14 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 		t.Fatalf("create community failed (%d): %s", commResp.Code, commResp.Body.String())
 	}
 
-	// 3. Configure custom self-hosted IRRd server + default -m masks in Web Settings and Create Customer
-	setIRRdResp := doReq(http.MethodPut, "/api/v1/settings", loginData.Token, map[string]string{
-		"irr_server_host": "10.20.1.50:8043",
-		"irr_max_mask_v4": "24",
-		"irr_max_mask_v6": "56",
+	// 3. Configure custom self-hosted IRRd server + default -m masks + numeric concurrency in Web Settings and Create Customer
+	setIRRdResp := doReq(http.MethodPut, "/api/v1/settings", loginData.Token, map[string]any{
+		"irr_server_host":                "10.20.1.50:8043",
+		"irr_max_mask_v4":                24,
+		"irr_max_mask_v6":                56,
+		"irr_worker_concurrency":         6,
+		"irr_private_worker_concurrency": 24,
+		"sync_timezone":                  "Asia/Tokyo",
 	})
 	if setIRRdResp.Code != http.StatusOK {
 		t.Fatalf("update irr_server_host failed (%d): %s", setIRRdResp.Code, setIRRdResp.Body.String())

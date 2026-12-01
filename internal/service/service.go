@@ -205,7 +205,9 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (retSumma
 		rtrWG.Add(1)
 		go func() {
 			defer rtrWG.Done()
-			if _, collectErr := s.CollectRouterPrefixLists(ctx, rtrCopy.ID, "system", rtrKeep); collectErr != nil {
+			rtrCtx, rtrCancel := context.WithTimeout(ctx, 90*time.Second)
+			defer rtrCancel()
+			if _, collectErr := s.CollectRouterPrefixLists(rtrCtx, rtrCopy.ID, "system", rtrKeep); collectErr != nil {
 				s.logs.System.Warn("router prefix-list collection failed",
 					"trace_id", runTraceID, "router", rtrCopy.Name, "error", collectErr.Error())
 			}

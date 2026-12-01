@@ -2,7 +2,7 @@
 <script setup lang="ts">
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
 
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Activity,
@@ -30,12 +30,18 @@ import {
 import ThemeSwitcher from '../components/ThemeSwitcher.vue'
 import { useAuth } from '../composables/useAuth'
 import { apiRequest } from '../api/client'
+import { useTimezone } from '../composables/useTimezone'
 import { useToast } from '../composables/useToast'
 
 const route = useRoute()
 const router = useRouter()
 const { currentUser, canWrite, isAdmin, clearSession } = useAuth()
+const { ensureTimezoneLoaded } = useTimezone()
 const { notify } = useToast()
+
+onMounted(() => {
+  ensureTimezoneLoaded()
+})
 
 const triggeringSync = ref(false)
 const showPwdModal = ref(false)

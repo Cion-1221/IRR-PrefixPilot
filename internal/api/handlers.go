@@ -5,6 +5,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/netip"
@@ -426,10 +427,31 @@ func (s *Server) handleGetSettings(c *gin.Context) {
 }
 
 func (s *Server) handleUpdateSettings(c *gin.Context) {
-	var updates map[string]string
-	if err := c.ShouldBindJSON(&updates); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "expected JSON key-value map"})
+	var rawUpdates map[string]any
+	if err := c.ShouldBindJSON(&rawUpdates); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "expected JSON key-value object"})
 		return
+	}
+	updates := make(map[string]string, len(rawUpdates))
+	for k, v := range rawUpdates {
+		if v == nil {
+			updates[k] = ""
+			continue
+		}
+		switch tv := v.(type) {
+		case string:
+			updates[k] = tv
+		case float64:
+			if tv == float64(int64(tv)) {
+				updates[k] = strconv.FormatInt(int64(tv), 10)
+			} else {
+				updates[k] = strconv.FormatFloat(tv, 'f', -1, 64)
+			}
+		case bool:
+			updates[k] = strconv.FormatBool(tv)
+		default:
+			updates[k] = fmt.Sprintf("%v", tv)
+		}
 	}
 
 	ctx := c.Request.Context()

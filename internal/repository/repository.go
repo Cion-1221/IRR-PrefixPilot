@@ -581,7 +581,11 @@ func (r *Repository) GetIRRSnapshot(ctx context.Context, customerID uint64, af i
 
 func (r *Repository) ListCustomerIRRSnapshots(ctx context.Context, customerID uint64) ([]model.IRRSnapshot, error) {
 	var snaps []model.IRRSnapshot
-	err := r.db.WithContext(ctx).Where("customer_id = ?", customerID).Order("address_family ASC").Find(&snaps).Error
+	err := r.db.WithContext(ctx).
+		Omit("canonical_prefixes_text").
+		Where("customer_id = ?", customerID).
+		Order("address_family ASC").
+		Find(&snaps).Error
 	return snaps, err
 }
 
@@ -681,7 +685,14 @@ func (r *Repository) SaveValidIRRSnapshot(
 			existing.FetchStatus = fetchStatus
 			existing.ErrorMessage = warnMsg
 			existing.LastFetchedAt = &now
-			if err := tx.Save(&existing).Error; err != nil {
+			existing.UpdatedAt = now
+			if err := tx.Model(&model.IRRSnapshot{}).Where("id = ?", existing.ID).Updates(map[string]any{
+				"query_target":    queryTarget,
+				"fetch_status":    fetchStatus,
+				"error_message":   warnMsg,
+				"last_fetched_at": &now,
+				"updated_at":      now,
+			}).Error; err != nil {
 				return err
 			}
 			outSnap = existing
@@ -739,22 +750,21 @@ func (r *Repository) SaveValidIRRSnapshot(
 }
 
 func pruneIRRRevisionsTx(tx *gorm.DB, customerID uint64, af int, keep int) error {
-	var ids []uint64
+	var allIDs []uint64
 	if err := tx.Model(&model.IRRRevision{}).
 		Where("customer_id = ? AND address_family = ?", customerID, af).
 		Order("version_no DESC").
-		Offset(keep).
-		Pluck("id", &ids).Error; err != nil {
+		Pluck("id", &allIDs).Error; err != nil {
 		return err
 	}
-	if len(ids) == 0 {
+	if len(allIDs) <= keep {
 		return nil
 	}
-	return tx.Where("id IN ?", ids).Delete(&model.IRRRevision{}).Error
+	return tx.Where("id IN ?", allIDs[keep:]).Delete(&model.IRRRevision{}).Error
 }
 
 func (r *Repository) ListIRRRevisions(ctx context.Context, customerID uint64, af int) ([]model.IRRRevision, error) {
-	q := r.db.WithContext(ctx).Where("customer_id = ?", customerID)
+	q := r.db.WithContext(ctx).Omit("canonical_prefixes_text", "diff_from_prev").Where("customer_id = ?", customerID)
 	if af == 4 || af == 6 {
 		q = q.Where("address_family = ?", af)
 	}
@@ -927,24 +937,24 @@ func (r *Repository) SaveRouterPLState(
 }
 
 func pruneRouterPLRevisionsTx(tx *gorm.DB, routerID uint64, logicalSystem, plName string, keep int) error {
-	var ids []uint64
+	var allIDs []uint64
 	if err := tx.Model(&model.RouterPLRevision{}).
 		Where("router_id = ? AND logical_system = ? AND prefix_list_name = ?", routerID, logicalSystem, plName).
 		Order("version_no DESC").
-		Offset(keep).
-		Pluck("id", &ids).Error; err != nil {
+		Pluck("id", &allIDs).Error; err != nil {
 		return err
 	}
-	if len(ids) == 0 {
+	if len(allIDs) <= keep {
 		return nil
 	}
-	return tx.Where("id IN ?", ids).Delete(&model.RouterPLRevision{}).Error
+	return tx.Where("id IN ?", allIDs[keep:]).Delete(&model.RouterPLRevision{}).Error
 }
 
 func (r *Repository) ListRouterPLRevisions(ctx context.Context, routerID uint64, logicalSystem, plName string) ([]model.RouterPLRevision, error) {
 	logicalSystem = strings.TrimSpace(logicalSystem)
 	var list []model.RouterPLRevision
 	err := r.db.WithContext(ctx).
+		Omit("canonical_prefixes_text", "raw_junos_stanza", "diff_from_prev").
 		Where("router_id = ? AND logical_system = ? AND prefix_list_name = ?", routerID, logicalSystem, plName).
 		Order("version_no DESC").
 		Find(&list).Error
@@ -1120,12 +1130,11 @@ func (r *Repository) FinishPipelineRun(ctx context.Context, run *model.PipelineR
 		return err
 	}
 	if keepMax > 0 {
-		var oldIDs []uint64
+		var allIDs []uint64
 		if err := r.db.WithContext(ctx).Model(&model.PipelineRun{}).
 			Order("id DESC").
-			Offset(keepMax).
-			Pluck("id", &oldIDs).Error; err == nil && len(oldIDs) > 0 {
-			_ = r.db.WithContext(ctx).Where("id IN ?", oldIDs).Delete(&model.PipelineRun{}).Error
+			Pluck("id", &allIDs).Error; err == nil && len(allIDs) > keepMax {
+			_ = r.db.WithContext(ctx).Where("id IN ?", allIDs[keepMax:]).Delete(&model.PipelineRun{}).Error
 		}
 	}
 	return nil

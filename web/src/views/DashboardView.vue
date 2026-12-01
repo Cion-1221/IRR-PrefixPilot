@@ -7,8 +7,10 @@ import { useRouter } from 'vue-router'
 import { AlertTriangle, CheckCircle2, Clock, RefreshCw, Search } from 'lucide-vue-next'
 import PaginationBar from '../components/PaginationBar.vue'
 import { apiRequest } from '../api/client'
+import { useTimezone } from '../composables/useTimezone'
 
 const router = useRouter()
+const { formatDateTime, setSystemTimezone } = useTimezone()
 const data = ref<any>(null)
 const allTasks = ref<any[]>([])
 const loading = ref(false)
@@ -34,6 +36,9 @@ async function loadDashboard() {
       apiRequest<any[]>('/tasks?limit=1000'),
     ])
     data.value = dash
+    if (dash?.scheduler?.timezone) {
+      setSystemTimezone(dash.scheduler.timezone)
+    }
     allTasks.value = tasks || dash?.recent_tasks || []
   } finally {
     loading.value = false
@@ -71,8 +76,7 @@ const nextRunCountdown = computed(() => {
 })
 
 function formatTime(ts?: string) {
-  if (!ts) return 'Never'
-  return new Date(ts).toLocaleString()
+  return formatDateTime(ts)
 }
 
 function statusBadge(st: string) {

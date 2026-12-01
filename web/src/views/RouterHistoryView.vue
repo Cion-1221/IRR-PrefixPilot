@@ -9,10 +9,12 @@ import MonacoDiffViewer from '../components/MonacoDiffViewer.vue'
 import SearchableSelect from '../components/SearchableSelect.vue'
 import { apiRequest } from '../api/client'
 import { useAuth } from '../composables/useAuth'
+import { useTimezone } from '../composables/useTimezone'
 import { useToast } from '../composables/useToast'
 
 const route = useRoute()
 const { canWrite } = useAuth()
+const { formatDateTime, ensureTimezoneLoaded } = useTimezone()
 const { notify } = useToast()
 
 const customers = ref<any[]>([])
@@ -244,7 +246,7 @@ onMounted(loadInitial)
                   <span style="color: var(--danger)">-{{ r.removed_count }}</span>
                 </td>
                 <td style="font-size: 12px; color: var(--text-muted)">
-                  {{ new Date(r.created_at).toLocaleString() }}
+                  {{ formatDateTime(r.created_at) }}
                 </td>
                 <td v-if="canWrite">
                   <button class="btn btn-sm" :disabled="rollingBack" @click="rollbackTo(r.version_no)">

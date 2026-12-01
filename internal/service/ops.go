@@ -191,14 +191,22 @@ func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]
 	}
 
 	results := s.irrEngine.FetchBatch(ctx, jobs, opts)
+	var saveErrors []string
 	for _, oc := range results {
 		if oc.BlockedOverwrite {
-			_ = s.repo.SaveBlockedIRRSnapshot(ctx, cust.ID, oc.AddressFamily, oc.QueryTarget, oc.Status, oc.ErrorMessage)
+			if bErr := s.repo.SaveBlockedIRRSnapshot(ctx, cust.ID, oc.AddressFamily, oc.QueryTarget, oc.Status, oc.ErrorMessage); bErr != nil {
+				saveErrors = append(saveErrors, fmt.Sprintf("IPv%d: %v", oc.AddressFamily, bErr))
+			}
 		} else {
-			_, _, _, _ = s.repo.SaveValidIRRSnapshot(
+			if _, _, _, sErr := s.repo.SaveValidIRRSnapshot(
 				ctx, cust.ID, oc.AddressFamily, oc.QueryTarget, oc.PrefixCount, oc.CanonicalText, oc.SHA256, oc.Status, oc.ErrorMessage, keep,
-			)
+			); sErr != nil {
+				saveErrors = append(saveErrors, fmt.Sprintf("IPv%d: %v", oc.AddressFamily, sErr))
+			}
 		}
+	}
+	if len(saveErrors) > 0 {
+		return results, fmt.Errorf("persist IRR snapshot failed: %s", strings.Join(saveErrors, "; "))
 	}
 
 	peers, _ := s.repo.ListPeers(ctx, repository.PeerFilter{CustomerID: cust.ID})
