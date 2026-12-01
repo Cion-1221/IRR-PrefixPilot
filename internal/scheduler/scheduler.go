@@ -151,7 +151,7 @@ func (s *Scheduler) executePipeline(trigger string) {
 	s.running.Store(true)
 	defer s.running.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Minute)
 	defer cancel()
 
 	var summary string
@@ -169,6 +169,19 @@ func (s *Scheduler) executePipeline(trigger string) {
 	s.lastRunAt = &now
 	s.lastRunSummary = summary
 	s.mu.Unlock()
+}
+
+// SeedLastRun restores the latest persisted pipeline execution timestamp and summary on startup.
+func (s *Scheduler) SeedLastRun(lastAt *time.Time, summary string) {
+	if lastAt == nil && strings.TrimSpace(summary) == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastRunAt == nil {
+		s.lastRunAt = lastAt
+		s.lastRunSummary = summary
+	}
 }
 
 // GetStatus returns a snapshot of the scheduler's configuration, next run time, and last execution summary.

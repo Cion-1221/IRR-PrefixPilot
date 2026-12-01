@@ -93,6 +93,7 @@ func NewServer(cfg *config.Config, svc *service.Service, cipher *crypto.Cipher, 
 
 		authed.GET("/tasks/pending", s.handleListPendingTasks)
 		authed.GET("/tasks", s.handleListTasks)
+		authed.GET("/scheduler/runs", s.handleListPipelineRuns)
 		authed.GET("/logs", s.handleQueryLogs)
 		authed.GET("/audit-logs", s.handleListAuditLogs)
 
@@ -484,6 +485,29 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 		}
 	}
 
+	if rawPubW, hasPubW := updates["irr_worker_concurrency"]; hasPubW {
+		trimmed := strings.TrimSpace(rawPubW)
+		if trimmed == "" {
+			updates["irr_worker_concurrency"] = "6"
+		} else if n, pErr := strconv.Atoi(trimmed); pErr != nil || n < 1 || n > 64 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "irr_worker_concurrency must be between 1 and 64"})
+			return
+		} else {
+			updates["irr_worker_concurrency"] = strconv.Itoa(n)
+		}
+	}
+	if rawPrivW, hasPrivW := updates["irr_private_worker_concurrency"]; hasPrivW {
+		trimmed := strings.TrimSpace(rawPrivW)
+		if trimmed == "" {
+			updates["irr_private_worker_concurrency"] = "24"
+		} else if n, pErr := strconv.Atoi(trimmed); pErr != nil || n < 1 || n > 128 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "irr_private_worker_concurrency must be between 1 and 128"})
+			return
+		} else {
+			updates["irr_private_worker_concurrency"] = strconv.Itoa(n)
+		}
+	}
+
 	if err := s.svc.Repo().UpdateSettings(ctx, updates); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -497,6 +521,16 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 		"message":   "settings hot-reloaded",
 		"scheduler": s.svc.Scheduler().GetStatus(),
 	})
+}
+
+func (s *Server) handleListPipelineRuns(c *gin.Context) {
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "200"))
+	runs, err := s.svc.Repo().ListPipelineRuns(c.Request.Context(), c.Query("q"), limit)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, runs)
 }
 
 func (s *Server) handleCronPreview(c *gin.Context) {
@@ -1133,6 +1167,11 @@ func (s *Server) handleListCustomers(c *gin.Context) {
 	c.JSON(http.StatusOK, out)
 }
 
+type customerUpsertResp struct {
+	model.Customer
+	Outcomes []irr.FetchOutcome `json:"outcomes,omitempty"`
+}
+
 func (s *Server) handleCreateCustomer(c *gin.Context) {
 	var item model.Customer
 	if err := c.ShouldBindJSON(&item); err != nil || strings.TrimSpace(item.CustomerCode) == "" || item.ASN == 0 {
@@ -1156,10 +1195,10 @@ func (s *Server) handleCreateCustomer(c *gin.Context) {
 		return
 	}
 	if item.MaxPrefixesV4 <= 0 {
-		item.MaxPrefixesV4 = 2000
+		item.MaxPrefixesV4 = 100000
 	}
 	if item.MaxPrefixesV6 <= 0 {
-		item.MaxPrefixesV6 = 2000
+		item.MaxPrefixesV6 = 100000
 	}
 	if item.DropGuardPct <= 0 {
 		item.DropGuardPct = 80
@@ -1168,7 +1207,13 @@ func (s *Server) handleCreateCustomer(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusCreated, item)
+	resp := customerUpsertResp{Customer: item}
+	if c.Query("auto_query") == "1" && item.Enabled {
+		if outcomes, rErr := s.svc.RefreshCustomerIRR(c.Request.Context(), item.ID); rErr == nil {
+			resp.Outcomes = outcomes
+		}
+	}
+	c.JSON(http.StatusCreated, resp)
 }
 
 func (s *Server) handleUpdateCustomer(c *gin.Context) {
@@ -1207,7 +1252,13 @@ func (s *Server) handleUpdateCustomer(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, item)
+	resp := customerUpsertResp{Customer: item}
+	if c.Query("auto_query") == "1" && item.Enabled {
+		if outcomes, rErr := s.svc.RefreshCustomerIRR(c.Request.Context(), item.ID); rErr == nil {
+			resp.Outcomes = outcomes
+		}
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func (s *Server) handleDeleteCustomer(c *gin.Context) {
@@ -1245,6 +1296,12 @@ func (s *Server) handleListIRRRevisions(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+	if c.Query("include_text") != "1" {
+		for i := range revs {
+			revs[i].CanonicalPrefixesText = ""
+			revs[i].DiffFromPrev = ""
+		}
 	}
 	c.JSON(http.StatusOK, revs)
 }
@@ -1453,6 +1510,13 @@ func (s *Server) handleListRouterRevisions(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+	if c.Query("include_text") != "1" {
+		for i := range revs {
+			revs[i].CanonicalPrefixesText = ""
+			revs[i].RawJunosStanza = ""
+			revs[i].DiffFromPrev = ""
+		}
 	}
 	c.JSON(http.StatusOK, revs)
 }

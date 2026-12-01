@@ -87,6 +87,13 @@ func New(
 			return nil, err
 		}
 	}
+	if prevRuns, rErr := repo.ListPipelineRuns(ctx, "", 1); rErr == nil && len(prevRuns) > 0 {
+		lastTime := prevRuns[0].StartedAt
+		if prevRuns[0].FinishedAt != nil {
+			lastTime = *prevRuns[0].FinishedAt
+		}
+		sched.SeedLastRun(&lastTime, prevRuns[0].Summary)
+	}
 	s.sched = sched
 	return s, nil
 }
@@ -136,11 +143,33 @@ func (s *Service) buildConnSpec(ctx context.Context, rtr *model.Router) (routerd
 	}, nil
 }
 
-// RunFullPipeline executes the 4-stage synchronization workflow across all enabled routers, customers, and 200+ BGP peers.
-func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, error) {
+// RunFullPipeline executes the 4-stage synchronization workflow across all enabled routers, customers, and BGP peers,
+// streaming IRR snapshot persistence so 1,000-2,000 AS-SETs with 50K+ prefixes run in bounded constant memory.
+func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (retSummary string, retErr error) {
 	runTraceID := newTraceID()
 	start := time.Now()
 	s.logs.System.Info("starting synchronization pipeline", "trace_id", runTraceID, "trigger", trigger)
+
+	runRec := &model.PipelineRun{
+		TraceID:     runTraceID,
+		TriggerType: trigger,
+		Status:      model.PipelineStatusRunning,
+		StartedAt:   start,
+	}
+	_ = s.repo.CreatePipelineRun(ctx, runRec)
+	defer func() {
+		fin := time.Now()
+		runRec.FinishedAt = &fin
+		runRec.DurationMs = fin.Sub(start).Milliseconds()
+		if retErr != nil {
+			runRec.Status = model.PipelineStatusFailed
+			runRec.Summary = fmt.Sprintf("Failed (%s): %v", trigger, retErr)
+		} else {
+			runRec.Status = model.PipelineStatusSucceeded
+			runRec.Summary = retSummary
+		}
+		_ = s.repo.FinishPipelineRun(context.Background(), runRec, 200)
+	}()
 
 	settings, err := s.repo.GetSettingsMap(ctx)
 	if err != nil {
@@ -153,11 +182,13 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, 
 	webhookURL := strings.TrimSpace(settings["webhook_notify_url"])
 
 	irrOpts := irr.Options{
-		DefaultServer:    settings["irr_server_host"],
-		DefaultMaxMaskV4: parsePositiveInt(settings["irr_max_mask_v4"], 24),
-		DefaultMaxMaskV6: parsePositiveInt(settings["irr_max_mask_v6"], 48),
-		Concurrency:      parsePositiveInt(settings["irr_worker_concurrency"], 6),
-		TimeoutSec:       parsePositiveInt(settings["irr_cmd_timeout_sec"], 45),
+		DefaultServer:      settings["irr_server_host"],
+		DefaultMaxMaskV4:   parsePositiveInt(settings["irr_max_mask_v4"], 24),
+		DefaultMaxMaskV6:   parsePositiveInt(settings["irr_max_mask_v6"], 48),
+		Concurrency:        parsePositiveInt(settings["irr_worker_concurrency"], 6),
+		PrivateConcurrency: parsePositiveInt(settings["irr_private_worker_concurrency"], 24),
+		TimeoutSec:         parsePositiveInt(settings["irr_cmd_timeout_sec"], 60),
+		MaxRetries:         1,
 	}
 
 	// === Step 1: Collect live prefix-lists concurrently from all enabled routers ===
@@ -182,7 +213,7 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, 
 	}
 	rtrWG.Wait()
 
-	// === Step 2: Concurrently fetch bgpq4 prefixes for all enabled customers & required address families ===
+	// === Step 2: Stream concurrent bgpq4 lookups for all enabled customers & persist snapshots immediately ===
 	customers, err := s.repo.ListCustomers(ctx)
 	if err != nil {
 		return "", err
@@ -196,9 +227,15 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, 
 		custID uint64
 		af     int
 	}
+	type lightOutcome struct {
+		BlockedOverwrite   bool
+		DropGuardTriggered bool
+		Status             string
+		ErrorMessage       string
+	}
 
-	// Query both IPv4 (-4) and IPv6 (-6) for every enabled customer so a single unified AS-SET
-	// (containing both route and route6 objects) automatically populates both address families.
+	// Query both IPv4 (-4) and IPv6 (-6) for every enabled customer (even if 0 BGP Peers exist yet)
+	// so IRR-only deployments and unified Dual-Stack AS-SETs stay continuously refreshed on Cron ticks.
 	activePeerAF := make(map[custAFKey]bool)
 	for _, p := range peers {
 		if p.Enabled {
@@ -208,10 +245,12 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, 
 
 	prevCountMap := make(map[custAFKey]int)
 	var jobs []irr.JobSpec
+	enabledCustomersCount := 0
 	for _, c := range customers {
 		if !c.Enabled {
 			continue
 		}
+		enabledCustomersCount++
 		for _, af := range []int{4, 6} {
 			prevCount := 0
 			if snap, _ := s.repo.GetIRRSnapshot(ctx, c.ID, af); snap != nil {
@@ -226,19 +265,23 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, 
 		}
 	}
 
-	outcomes := s.irrEngine.FetchBatch(ctx, jobs, irrOpts)
-	outcomeMap := make(map[custAFKey]irr.FetchOutcome, len(outcomes))
-	blockedCount := 0
+	outcomeMap := make(map[custAFKey]lightOutcome, len(jobs))
+	blockedCount, snapshotsChanged, snapshotsUnchanged := 0, 0, 0
 
-	for _, oc := range outcomes {
+	batchStats := s.irrEngine.FetchStream(ctx, jobs, irrOpts, func(_ int, oc irr.FetchOutcome) {
 		key := custAFKey{custID: oc.CustomerID, af: oc.AddressFamily}
-		outcomeMap[key] = oc
+		outcomeMap[key] = lightOutcome{
+			BlockedOverwrite:   oc.BlockedOverwrite,
+			DropGuardTriggered: oc.DropGuardTriggered,
+			Status:             oc.Status,
+			ErrorMessage:       oc.ErrorMessage,
+		}
 		if oc.BlockedOverwrite {
 			_ = s.repo.SaveBlockedIRRSnapshot(ctx, oc.CustomerID, oc.AddressFamily, oc.QueryTarget, oc.Status, oc.ErrorMessage)
 			// Suppress false-positive alerts when an unused address family (no active Peer and no prior prefixes)
 			// simply has 0 registered routes in a single-stack customer's AS-SET.
 			if oc.Status == model.FetchStatusEmptyBlocked && !activePeerAF[key] && prevCountMap[key] == 0 {
-				continue
+				return
 			}
 			blockedCount++
 			s.logs.PeerSync.Warn("customer IRR fetch blocked by safeguard",
@@ -252,17 +295,23 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, 
 			)
 			s.sendWebhookAsync(webhookURL, fmt.Sprintf("[IRR PrefixPilot] Safeguard blocked %s (IPv%d %s): %s",
 				oc.CustomerCode, oc.AddressFamily, oc.QueryTarget, oc.ErrorMessage))
-			continue
+			return
 		}
 
-		_, _, _, saveErr := s.repo.SaveValidIRRSnapshot(
+		_, _, changed, saveErr := s.repo.SaveValidIRRSnapshot(
 			ctx, oc.CustomerID, oc.AddressFamily, oc.QueryTarget,
 			oc.PrefixCount, oc.CanonicalText, oc.SHA256, oc.Status, oc.ErrorMessage, irrKeep,
 		)
 		if saveErr != nil {
 			s.logs.System.Error("save IRR snapshot failed", "cust", oc.CustomerCode, "error", saveErr.Error())
+			return
 		}
-	}
+		if changed {
+			snapshotsChanged++
+		} else {
+			snapshotsUnchanged++
+		}
+	})
 
 	// === Step 3: Evaluate every enabled Peer (bgpq4 SHA256 vs Router actual SHA256) ===
 	type routerBatchItem struct {
@@ -461,8 +510,23 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (string, 
 		}
 	}
 
-	summary := fmt.Sprintf("Completed (%s) in %s: %d in-sync, %d auto-applied, %d pending approval, %d observe-drifted, %d blocked",
-		trigger, time.Since(start).Round(time.Millisecond), inSyncCount, autoAppliedCount, pendingCount, driftedCount, blockedCount)
+	runRec.CustomersTotal = enabledCustomersCount
+	runRec.JobsTotal = batchStats.TotalJobs
+	runRec.UniqueQueries = batchStats.UniqueQueries
+	runRec.SnapshotsChanged = snapshotsChanged
+	runRec.SnapshotsUnchanged = snapshotsUnchanged
+	runRec.SnapshotsBlocked = blockedCount
+	runRec.PeersInSync = inSyncCount
+	runRec.PeersAutoApplied = autoAppliedCount
+	runRec.PeersPending = pendingCount
+	runRec.PeersDrifted = driftedCount
+
+	summary := fmt.Sprintf(
+		"Completed (%s) in %s: IRR %d customers (%d changed, %d unchanged, %d blocked) | Peers: %d in-sync, %d auto-applied, %d pending, %d drifted",
+		trigger, time.Since(start).Round(time.Millisecond),
+		enabledCustomersCount, snapshotsChanged, snapshotsUnchanged, blockedCount,
+		inSyncCount, autoAppliedCount, pendingCount, driftedCount,
+	)
 	s.logs.System.Info("synchronization pipeline finished", "trace_id", runTraceID, "summary", summary)
 	return summary, nil
 }

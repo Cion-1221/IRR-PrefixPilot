@@ -153,22 +153,31 @@ onBeforeUnmount(() => {
         <div class="metric-sub">Review in Monaco Diff Console &rarr;</div>
       </div>
 
-      <div class="card">
+      <div class="card" style="cursor: pointer" @click="router.push('/system/settings')">
         <div class="metric-title">Next Scheduled Sync</div>
         <div class="metric-value mono" style="font-size: 21px">{{ nextRunCountdown }}</div>
         <div class="metric-sub mono">
-          {{ data.scheduler?.cron_expr }} ({{ data.scheduler?.timezone }})
+          {{ data.scheduler?.cron_expr }} ({{ data.scheduler?.timezone }}) &rarr;
         </div>
       </div>
     </div>
 
-    <div v-if="data?.scheduler?.last_run_summary" class="card" style="display: flex; align-items: center; gap: 12px">
-      <CheckCircle2 v-if="!data.scheduler.last_run_summary.startsWith('Failed')" :size="18" color="var(--success)" />
-      <AlertTriangle v-else :size="18" color="var(--danger)" />
-      <div style="font-size: 13px">
-        <strong>Last Pipeline Summary ({{ formatTime(data.scheduler.last_run_at) }}):</strong>
-        <span style="margin-left: 8px; color: var(--text-secondary)">{{ data.scheduler.last_run_summary }}</span>
+    <div
+      v-if="data?.scheduler?.last_run_summary"
+      class="card"
+      style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap"
+    >
+      <div style="display: flex; align-items: center; gap: 10px; font-size: 13px">
+        <CheckCircle2 v-if="!data.scheduler.last_run_summary.startsWith('Failed')" :size="18" color="var(--success)" />
+        <AlertTriangle v-else :size="18" color="var(--danger)" />
+        <div>
+          <strong>Last Pipeline Summary ({{ formatTime(data.scheduler.last_run_at) }}):</strong>
+          <span style="margin-left: 8px; color: var(--text-secondary)">{{ data.scheduler.last_run_summary }}</span>
+        </div>
       </div>
+      <button class="btn btn-sm" @click="router.push('/system/settings')">
+        <span>Cron Run History &rarr;</span>
+      </button>
     </div>
 
     <div class="card">

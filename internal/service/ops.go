@@ -168,11 +168,13 @@ func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]
 	settings, _ := s.repo.GetSettingsMap(ctx)
 	keep := parsePositiveInt(settings["irr_keep_revisions"], 30)
 	opts := irr.Options{
-		DefaultServer:    settings["irr_server_host"],
-		DefaultMaxMaskV4: parsePositiveInt(settings["irr_max_mask_v4"], 24),
-		DefaultMaxMaskV6: parsePositiveInt(settings["irr_max_mask_v6"], 48),
-		Concurrency:      2,
-		TimeoutSec:       parsePositiveInt(settings["irr_cmd_timeout_sec"], 45),
+		DefaultServer:      settings["irr_server_host"],
+		DefaultMaxMaskV4:   parsePositiveInt(settings["irr_max_mask_v4"], 24),
+		DefaultMaxMaskV6:   parsePositiveInt(settings["irr_max_mask_v6"], 48),
+		Concurrency:        2,
+		PrivateConcurrency: 2,
+		TimeoutSec:         parsePositiveInt(settings["irr_cmd_timeout_sec"], 60),
+		MaxRetries:         1,
 	}
 
 	var jobs []irr.JobSpec
@@ -208,37 +210,37 @@ func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]
 
 // PeerSpecRequest represents the payload for previewing, creating (including multi-router & dual-stack batch), or updating a BGP Peer.
 type PeerSpecRequest struct {
-	CustomerID         uint64   `json:"customer_id"`
-	RouterID           uint64   `json:"router_id"`
-	RouterIDs          []uint64 `json:"router_ids"` // Supports multi-router dual-homing batch provisioning
-	ProductProfileID   *uint64  `json:"product_profile_id"`
-	LogicalSystem      string   `json:"logical_system"`
-	RoutingInstance    string   `json:"routing_instance"`
-	AddressFamily      int      `json:"address_family"`
-	DualStack          bool     `json:"dual_stack"` // Provision both IPv4 (inet) and IPv6 (inet6) Peers in one submission
-	DestTag            string   `json:"dest_tag"`
-	BGPGroupName       string   `json:"bgp_group_name"`
-	BGPGroupNameV6     string   `json:"bgp_group_name_v6"`
-	NeighborIP         string   `json:"neighbor_ip"`
-	LocalIPCIDR        string   `json:"local_ip_cidr"`
-	NeighborIPV6       string   `json:"neighbor_ip_v6"`
-	LocalIPCIDRV6      string   `json:"local_ip_cidr_v6"`
-	InterfaceName      string   `json:"interface_name"`
-	VLANUnit           int      `json:"vlan_unit"`
-	PrefixListName     string   `json:"prefix_list_name"`
-	PrefixListNameV6   string   `json:"prefix_list_name_v6"`
-	PolicyInName       string   `json:"policy_in_name"`
-	PolicyOutName      string   `json:"policy_out_name"`
-	ExportRouteMode    string   `json:"export_route_mode"`
-	BGPPrefixLimit     int      `json:"bgp_prefix_limit"`
-	BGPPrefixLimitV6   int      `json:"bgp_prefix_limit_v6"`
-	MD5Key             string   `json:"md5_key"`
-	RTBHCommunityName  string   `json:"rtbh_community_name"`
-	CommunityIDs       []uint64 `json:"community_ids"`
-	SyncMode           string   `json:"sync_mode"`
-	Enabled            *bool    `json:"enabled"`
-	RefreshIRRFirst    bool     `json:"refresh_irr_first"`
-	CustomConfigText   string   `json:"custom_config_text"` // Optional manual override if edited directly
+	CustomerID        uint64   `json:"customer_id"`
+	RouterID          uint64   `json:"router_id"`
+	RouterIDs         []uint64 `json:"router_ids"` // Supports multi-router dual-homing batch provisioning
+	ProductProfileID  *uint64  `json:"product_profile_id"`
+	LogicalSystem     string   `json:"logical_system"`
+	RoutingInstance   string   `json:"routing_instance"`
+	AddressFamily     int      `json:"address_family"`
+	DualStack         bool     `json:"dual_stack"` // Provision both IPv4 (inet) and IPv6 (inet6) Peers in one submission
+	DestTag           string   `json:"dest_tag"`
+	BGPGroupName      string   `json:"bgp_group_name"`
+	BGPGroupNameV6    string   `json:"bgp_group_name_v6"`
+	NeighborIP        string   `json:"neighbor_ip"`
+	LocalIPCIDR       string   `json:"local_ip_cidr"`
+	NeighborIPV6      string   `json:"neighbor_ip_v6"`
+	LocalIPCIDRV6     string   `json:"local_ip_cidr_v6"`
+	InterfaceName     string   `json:"interface_name"`
+	VLANUnit          int      `json:"vlan_unit"`
+	PrefixListName    string   `json:"prefix_list_name"`
+	PrefixListNameV6  string   `json:"prefix_list_name_v6"`
+	PolicyInName      string   `json:"policy_in_name"`
+	PolicyOutName     string   `json:"policy_out_name"`
+	ExportRouteMode   string   `json:"export_route_mode"`
+	BGPPrefixLimit    int      `json:"bgp_prefix_limit"`
+	BGPPrefixLimitV6  int      `json:"bgp_prefix_limit_v6"`
+	MD5Key            string   `json:"md5_key"`
+	RTBHCommunityName string   `json:"rtbh_community_name"`
+	CommunityIDs      []uint64 `json:"community_ids"`
+	SyncMode          string   `json:"sync_mode"`
+	Enabled           *bool    `json:"enabled"`
+	RefreshIRRFirst   bool     `json:"refresh_irr_first"`
+	CustomConfigText  string   `json:"custom_config_text"` // Optional manual override if edited directly
 }
 
 // PeerPreviewResponse returns rendered Junos turn-up config, naming suggestions, and prefix recommendations.

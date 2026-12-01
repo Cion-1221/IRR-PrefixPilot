@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,14 +16,27 @@ import (
 )
 
 type mockRunner struct {
-	outputs  map[string]string
-	lastArgs []string
+	mu           sync.Mutex
+	outputs      map[string]string
+	lastArgs     []string
+	callCount    atomic.Int32
+	failFirstFor map[string]bool
 }
 
 func (m *mockRunner) Run(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
-	m.lastArgs = append([]string(nil), args...)
+	m.callCount.Add(1)
 	target := args[len(args)-1]
+
+	m.mu.Lock()
+	m.lastArgs = append([]string(nil), args...)
+	if m.failFirstFor != nil && m.failFirstFor[target] {
+		delete(m.failFirstFor, target)
+		m.mu.Unlock()
+		return nil, []byte("connection reset by peer"), fmt.Errorf("exit status 1")
+	}
 	out, ok := m.outputs[target]
+	m.mu.Unlock()
+
 	if !ok {
 		return nil, []byte("irr timeout"), fmt.Errorf("exit status 1")
 	}
@@ -40,10 +55,13 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 			"AS-EMPTY":   `{"ipp_prefixes":[]}`,
 			"AS-HUGE":    `{"ipp_prefixes":[` + strings.Join(largeEntries, ",") + `]}`,
 		},
+		failFirstFor: map[string]bool{
+			"AS-EXAMPLE": true,
+		},
 	}
 	eng := NewEngine("/usr/bin/bgpq4", runner)
 
-	// 1. Normal lookup with custom self-hosted IRRd (-h 10.20.1.50:8043), custom -m 28, and NO -S flag
+	// 1. Normal lookup with custom self-hosted IRRd (-h 10.20.1.50:8043), custom -m 28, MaxRetries=1, and NO -S flag
 	cust := &model.Customer{
 		ID:                  1,
 		CustomerCode:        "CUST01",
@@ -54,9 +72,13 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 		DropGuardPct:        80,
 		ExtraPrefixesV4JSON: `["192.0.2.0/24"]`,
 	}
-	res := eng.FetchCustomer(context.Background(), cust, 4, 0, Options{DefaultServer: "10.20.1.50:8043", DefaultMaxMaskV4: 24})
+	res := eng.FetchCustomer(context.Background(), cust, 4, 0, Options{
+		DefaultServer:    "10.20.1.50:8043",
+		DefaultMaxMaskV4: 24,
+		MaxRetries:       1,
+	})
 	if res.Status != model.FetchStatusOK || res.PrefixCount != 3 || res.EffectiveServer != "10.20.1.50:8043" || res.EffectiveMaxMask != 28 {
-		t.Fatalf("expected 3 ok prefixes via 10.20.1.50:8043 (-m 28), got status=%s count=%d srv=%s mask=%d err=%s",
+		t.Fatalf("expected 3 ok prefixes via 10.20.1.50:8043 (-m 28) after retry, got status=%s count=%d srv=%s mask=%d err=%s",
 			res.Status, res.PrefixCount, res.EffectiveServer, res.EffectiveMaxMask, res.ErrorMessage)
 	}
 	joinedArgs := strings.Join(runner.lastArgs, " ")
@@ -130,5 +152,63 @@ func TestFetchCustomerAndSafeguards(t *testing.T) {
 	probeMsg, err := ProbeIRRdServer(context.Background(), ln.Addr().String(), 3*time.Second)
 	if err != nil || !strings.Contains(probeMsg, "IRRd 4.4.2") {
 		t.Fatalf("expected ProbeIRRdServer to read IRRd version banner, got msg=%q err=%v", probeMsg, err)
+	}
+}
+
+func TestIsPublicIRRServerAndFetchStreamDedup(t *testing.T) {
+	if !IsPublicIRRServer("") || !IsPublicIRRServer("rr.ntt.net:43") || !IsPublicIRRServer("whois.radb.net") {
+		t.Fatalf("expected empty, rr.ntt.net:43, and whois.radb.net to be classified as public IRRd")
+	}
+	if IsPublicIRRServer("10.20.1.50:8043") || IsPublicIRRServer("127.0.0.1:43") || IsPublicIRRServer("irrd.internal.example.net:43") {
+		t.Fatalf("expected private IP and custom internal IRRd hostname to be classified as self-hosted/private")
+	}
+
+	runner := &mockRunner{
+		outputs: map[string]string{
+			"AS-SHARED-SET": `{"ipp_prefixes":[{"prefix":"203.0.113.0/24","exact":true},{"prefix":"198.51.100.0/24","exact":true}]}`,
+			"AS-PRIVATE":    `{"ipp_prefixes":[{"prefix":"192.0.2.0/24","exact":true}]}`,
+		},
+	}
+	eng := NewEngine("/usr/bin/bgpq4", runner)
+
+	// 3 jobs: 2 share identical query key (AS-SHARED-SET on public default), 1 queries private IRRd (10.20.1.50:43).
+	// Customer 2 has a stricter ceiling (1) so per-customer safeguards still apply independently despite query dedup!
+	jobs := []JobSpec{
+		{
+			Customer:      model.Customer{ID: 10, CustomerCode: "C10", ASN: 65010, AsSetV4: "AS-SHARED-SET", MaxPrefixesV4: 100},
+			AddressFamily: 4,
+		},
+		{
+			Customer:      model.Customer{ID: 11, CustomerCode: "C11", ASN: 65011, AsSetV4: "AS-SHARED-SET", MaxPrefixesV4: 1},
+			AddressFamily: 4,
+		},
+		{
+			Customer:      model.Customer{ID: 12, CustomerCode: "C12", ASN: 65012, AsSetV4: "AS-PRIVATE", IRRServer: "10.20.1.50:43", MaxPrefixesV4: 100},
+			AddressFamily: 4,
+		},
+	}
+
+	got := make([]FetchOutcome, len(jobs))
+	stats := eng.FetchStream(context.Background(), jobs, Options{
+		Concurrency:        4,
+		PrivateConcurrency: 16,
+	}, func(idx int, oc FetchOutcome) {
+		got[idx] = oc
+	})
+
+	if stats.TotalJobs != 3 || stats.UniqueQueries != 2 {
+		t.Fatalf("expected 3 jobs deduplicated into 2 unique bgpq4 queries, got %+v", stats)
+	}
+	if runner.callCount.Load() != 2 {
+		t.Fatalf("expected bgpq4 runner to be invoked 2 times, got %d", runner.callCount.Load())
+	}
+	if got[0].Status != model.FetchStatusOK || got[0].PrefixCount != 2 {
+		t.Fatalf("expected job 0 ok with 2 prefixes, got %+v", got[0])
+	}
+	if got[1].Status != model.FetchStatusExceedLimitBlocked || !got[1].BlockedOverwrite {
+		t.Fatalf("expected job 1 to trigger per-customer ceiling block (2 > 1), got %+v", got[1])
+	}
+	if got[2].Status != model.FetchStatusOK || got[2].EffectiveServer != "10.20.1.50:43" {
+		t.Fatalf("expected job 2 ok via 10.20.1.50:43, got %+v", got[2])
 	}
 }

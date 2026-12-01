@@ -282,4 +282,26 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 	if tplPeerResp.Code != http.StatusCreated || !bytes.Contains(tplPeerResp.Body.Bytes(), []byte(`"router_name":"Template Only"`)) {
 		t.Fatalf("expected routerless template-only peer creation to succeed, got (%d): %s", tplPeerResp.Code, tplPeerResp.Body.String())
 	}
+
+	// 8. Verify IRR-only customer creation with ?auto_query=1 (no BGP peers created) populates v4+v6 immediately
+	irrOnlyResp := doReq(http.MethodPost, "/api/v1/customers?auto_query=1", loginData.Token, map[string]any{
+		"customer_code": "CUST02",
+		"customer_name": "IRR Only Downstream Ltd.",
+		"asn":           64510,
+		"as_set_v4":     "AS-EXAMPLE",
+		"as_set_v6":     "AS-EXAMPLE",
+		"max_mask_v4":   28,
+		"enabled":       true,
+	})
+	if irrOnlyResp.Code != http.StatusCreated || !bytes.Contains(irrOnlyResp.Body.Bytes(), []byte(`"outcomes"`)) {
+		t.Fatalf("expected auto_query=1 customer creation to return live bgpq4 outcomes immediately, got (%d): %s",
+			irrOnlyResp.Code, irrOnlyResp.Body.String())
+	}
+
+	// 9. Verify persisted pipeline execution history (/api/v1/scheduler/runs)
+	runsResp := doReq(http.MethodGet, "/api/v1/scheduler/runs", loginData.Token, nil)
+	if runsResp.Code != http.StatusOK || !bytes.Contains(runsResp.Body.Bytes(), []byte(`"trigger_type":"test"`)) {
+		t.Fatalf("expected /api/v1/scheduler/runs to return persisted pipeline run history, got (%d): %s",
+			runsResp.Code, runsResp.Body.String())
+	}
 }

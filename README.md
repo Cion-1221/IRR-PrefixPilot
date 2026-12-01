@@ -45,6 +45,7 @@ Pre-compiled **backend server binaries** (`irr-prefixpilot-linux-amd64` / `arm64
 | :--- | :--- | :--- | :--- | :--- |
 | **Standard Production**<br>*(100 Customers / 200+ Peers / 1K–10K prefixes)* | **2 – 4 vCPU** | **4 GB** | **40 GB** | Server binary uses ~80 MB RAM; 4 GB covers local PostgreSQL/MariaDB buffer cache (2 GB if using an external DB) |
 | **Large Carrier Scale**<br>*(500+ Customers / 1000+ Peers)* | **4 vCPU** | **8 GB** | **80 GB** | Supports higher `bgpq4` concurrency and extended revision retention |
+| **Hyperscale Transit**<br>*(1,000–2,000 AS-SETs / 40K–50K+ prefixes each)* | **8 vCPU** | **8 – 16 GB** | **160 GB+** | Streaming snapshot persistence keeps Go heap < 150 MB; pair with a **self-hosted IRRd v4** (`irr_private_worker_concurrency: 24–48`) for ~2–3 min full-table syncs |
 
 ### Firewall & Reachability Matrix
 

@@ -150,8 +150,8 @@ type RoutingInstance struct {
 	ID                  uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
 	Name                string    `gorm:"size:128;uniqueIndex:uk_ri_lsys_name,priority:2;not null" json:"name"`
 	ParentLogicalSystem string    `gorm:"size:128;not null;default:'';uniqueIndex:uk_ri_lsys_name,priority:1" json:"parent_logical_system"` // "" = Global
-	InstanceType        string    `gorm:"size:32;not null;default:'virtual-router'" json:"instance_type"`                                    // virtual-router | vrf | forwarding
-	RouterIDsJSON       LongText  `gorm:"column:router_ids_json;not null" json:"router_ids_json"`                                            // [] = All Routers
+	InstanceType        string    `gorm:"size:32;not null;default:'virtual-router'" json:"instance_type"`                                   // virtual-router | vrf | forwarding
+	RouterIDsJSON       LongText  `gorm:"column:router_ids_json;not null" json:"router_ids_json"`                                           // [] = All Routers
 	Description         string    `gorm:"size:256;not null;default:''" json:"description"`
 	SortOrder           int       `gorm:"not null;default:100" json:"sort_order"`
 	Enabled             bool      `gorm:"not null;default:true" json:"enabled"`
@@ -213,8 +213,8 @@ type Customer struct {
 	AggregateEnabled    bool      `gorm:"not null;default:false" json:"aggregate_enabled"`
 	MaxMaskV4           int       `gorm:"column:max_mask_v4;not null;default:0" json:"max_mask_v4"` // 0 = inherit global irr_max_mask_v4 (default 24), 1-32
 	MaxMaskV6           int       `gorm:"column:max_mask_v6;not null;default:0" json:"max_mask_v6"` // 0 = inherit global irr_max_mask_v6 (default 48), 1-128
-	MaxPrefixesV4       int       `gorm:"not null;default:2000" json:"max_prefixes_v4"`
-	MaxPrefixesV6       int       `gorm:"not null;default:2000" json:"max_prefixes_v6"`
+	MaxPrefixesV4       int       `gorm:"not null;default:100000" json:"max_prefixes_v4"`           // 0 = unlimited; default 100000 supports 40K-50K+ AS-SETs
+	MaxPrefixesV6       int       `gorm:"not null;default:100000" json:"max_prefixes_v6"`           // 0 = unlimited; default 100000 supports 40K-50K+ AS-SETs
 	DropGuardPct        int       `gorm:"not null;default:80" json:"drop_guard_pct"`
 	ExtraPrefixesV4JSON LongText  `gorm:"column:extra_prefixes_v4_json;not null" json:"extra_prefixes_v4_json"`
 	ExtraPrefixesV6JSON LongText  `gorm:"column:extra_prefixes_v6_json;not null" json:"extra_prefixes_v6_json"`
@@ -322,7 +322,7 @@ type IRRRevision struct {
 func (IRRRevision) TableName() string { return "irr_revisions" }
 
 // RouterPLState stores the live collected prefix-list state on a target router.
-// Note: LogicalSystem uses NOT NULL DEFAULT '' (never NULL) to guarantee cross-DB unique index integrity.
+// Note: LogicalSystem uses NOT NULL DEFAULT ” (never NULL) to guarantee cross-DB unique index integrity.
 type RouterPLState struct {
 	ID                    uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
 	RouterID              uint64     `gorm:"uniqueIndex:uk_rtr_pl_state,priority:1;not null" json:"router_id"`
@@ -423,3 +423,33 @@ type AuditLog struct {
 }
 
 func (AuditLog) TableName() string { return "audit_logs" }
+
+const (
+	PipelineStatusRunning   = "running"
+	PipelineStatusSucceeded = "succeeded"
+	PipelineStatusFailed    = "failed"
+)
+
+// PipelineRun persists execution history for scheduled Cron ticks and manual full-pipeline runs.
+type PipelineRun struct {
+	ID                 uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
+	TraceID            string     `gorm:"size:64;index;not null" json:"trace_id"`
+	TriggerType        string     `gorm:"size:64;index;not null;default:'scheduled'" json:"trigger_type"`
+	Status             string     `gorm:"size:32;index;not null;default:'running'" json:"status"`
+	CustomersTotal     int        `gorm:"not null;default:0" json:"customers_total"`
+	JobsTotal          int        `gorm:"not null;default:0" json:"jobs_total"`
+	UniqueQueries      int        `gorm:"not null;default:0" json:"unique_queries"`
+	SnapshotsChanged   int        `gorm:"not null;default:0" json:"snapshots_changed"`
+	SnapshotsUnchanged int        `gorm:"not null;default:0" json:"snapshots_unchanged"`
+	SnapshotsBlocked   int        `gorm:"not null;default:0" json:"snapshots_blocked"`
+	PeersInSync        int        `gorm:"not null;default:0" json:"peers_in_sync"`
+	PeersAutoApplied   int        `gorm:"not null;default:0" json:"peers_auto_applied"`
+	PeersPending       int        `gorm:"not null;default:0" json:"peers_pending"`
+	PeersDrifted       int        `gorm:"not null;default:0" json:"peers_drifted"`
+	DurationMs         int64      `gorm:"not null;default:0" json:"duration_ms"`
+	Summary            string     `gorm:"size:512;not null;default:''" json:"summary"`
+	StartedAt          time.Time  `gorm:"index;not null" json:"started_at"`
+	FinishedAt         *time.Time `json:"finished_at"`
+}
+
+func (PipelineRun) TableName() string { return "pipeline_runs" }

@@ -5,6 +5,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  Activity,
   CalendarClock,
   ChevronRight,
   ClipboardList,
@@ -40,11 +41,18 @@ const tabRouteMap: Record<SysTab, string> = {
 const activeTab = ref<SysTab>((route.meta.tab as SysTab) || 'settings')
 const customers = ref<any[]>([])
 
-// Settings state
+// Settings & Pipeline Run History state
 const settingsMap = ref<Record<string, string>>({})
+const schedulerStatus = ref<any>(null)
 const nextRunsPreview = ref<string[]>([])
 const savingSettings = ref(false)
 const testingIRRd = ref(false)
+
+const pipelineRuns = ref<any[]>([])
+const runSearch = ref('')
+const runTriggerFilter = ref<'' | 'scheduled' | 'manual'>('')
+const runPage = ref(1)
+const runPageSize = ref(10)
 
 // Rotating Logs state (Searchable Customer dropdown + Level + Keyword + Pagination)
 const logType = ref<'peer-sync' | 'system'>('peer-sync')
@@ -96,9 +104,9 @@ const pageMeta = computed(() => {
     default:
       return {
         crumb: 'Hot Settings & Cron',
-        title: 'Hot Settings & Cron Schedule',
+        title: 'Hot Settings, Concurrency & Cron History',
         subtitle:
-          'Dynamically configure pipeline Cron schedules, global IRRd & mask parameters, NETCONF Source IP, and log retention without restarting the server',
+          'Dynamically configure Cron schedules, Public vs Self-Hosted IRRd worker pools, NETCONF Source IP, and verify every scheduled pipeline execution',
       }
   }
 })
@@ -116,12 +124,16 @@ watch(
     if (!newTab) return
     const t = newTab as SysTab
     activeTab.value = t
-    if (t === 'logs') loadLogs()
+    if (t === 'settings') loadPipelineRuns()
+    else if (t === 'logs') loadLogs()
     else if (t === 'audit') loadAudit()
     else if (t === 'users') loadUsers()
   }
 )
 
+watch([runSearch, runTriggerFilter], () => {
+  runPage.value = 1
+})
 watch([logCustomerCode, logLevelFilter, logKeyword, logType], () => {
   logPage.value = 1
 })
@@ -136,6 +148,20 @@ function slicePage<T>(list: T[], p: number, sz: number): T[] {
   const start = (Math.max(1, p) - 1) * sz
   return list.slice(start, start + sz)
 }
+
+const filteredPipelineRuns = computed(() => {
+  const kw = runSearch.value.trim().toLowerCase()
+  return pipelineRuns.value.filter((r) => {
+    if (runTriggerFilter.value === 'scheduled' && r.trigger_type !== 'scheduled') return false
+    if (runTriggerFilter.value === 'manual' && r.trigger_type === 'scheduled') return false
+    if (kw) {
+      const hay = `#${r.id} ${r.trace_id || ''} ${r.trigger_type || ''} ${r.status || ''} ${r.summary || ''}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
+})
+const pagedPipelineRuns = computed(() => slicePage(filteredPipelineRuns.value, runPage.value, runPageSize.value))
 
 const customerLogOptions = computed(() => [
   { value: '', label: `All Customers (${customers.value.length})` },
@@ -185,6 +211,7 @@ const cronPresets = [
   { label: 'Every Hour', expr: '0 * * * *' },
   { label: 'Every 2 Hours', expr: '0 */2 * * *' },
   { label: 'Every 4 Hours', expr: '0 */4 * * *' },
+  { label: 'Daily 03:00', expr: '0 3 * * *' },
   { label: 'Daily 03:30', expr: '30 3 * * *' },
 ]
 
@@ -270,16 +297,24 @@ const timezoneOptions = computed(() => {
 
 async function loadSettings() {
   const [res, custList] = await Promise.all([
-    apiRequest<{ settings: any[] }>('/settings'),
+    apiRequest<{ settings: any[]; scheduler: any }>('/settings'),
     apiRequest<any[]>('/customers'),
   ])
   customers.value = custList || []
+  schedulerStatus.value = res.scheduler || null
   const map: Record<string, string> = {}
   for (const item of res.settings || []) {
     map[item.setting_key] = item.setting_value
   }
+  if (!map.irr_private_worker_concurrency) {
+    map.irr_private_worker_concurrency = '24'
+  }
   settingsMap.value = map
   await previewCron()
+}
+
+async function loadPipelineRuns() {
+  pipelineRuns.value = (await apiRequest<any[]>('/scheduler/runs?limit=300')) || []
 }
 
 async function previewCron() {
@@ -300,10 +335,11 @@ async function previewCron() {
 async function saveSettings() {
   savingSettings.value = true
   try {
-    await apiRequest('/settings', {
+    const res = await apiRequest<{ scheduler: any }>('/settings', {
       method: 'PUT',
       body: JSON.stringify(settingsMap.value),
     })
+    schedulerStatus.value = res.scheduler || schedulerStatus.value
     notify('Dynamic settings hot-reloaded without service restart.', 'success')
     await previewCron()
   } catch (err: any) {
@@ -356,8 +392,15 @@ async function createUser() {
   }
 }
 
+function formatDuration(ms?: number): string {
+  if (!ms || ms <= 0) return '< 1 ms'
+  if (ms < 1000) return `${ms} ms`
+  return `${(ms / 1000).toFixed(2)} s`
+}
+
 onMounted(() => {
   loadSettings()
+  loadPipelineRuns()
   loadLogs()
   if (activeTab.value === 'audit') loadAudit()
   if (activeTab.value === 'users') loadUsers()
@@ -427,187 +470,331 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- TAB 1: DYNAMIC SETTINGS -->
-    <div v-if="activeTab === 'settings'" class="card">
-      <form @submit.prevent="saveSettings" style="display: flex; flex-direction: column; gap: 18px">
-        <div class="form-section">
-          <div class="form-section-head">
-            <span class="form-section-title">1. Synchronization Schedule &amp; Autonomous Master Switch</span>
-          </div>
+    <!-- TAB 1: DYNAMIC SETTINGS + PERSISTENT CRON EXECUTION HISTORY -->
+    <template v-if="activeTab === 'settings'">
+      <div class="card">
+        <form @submit.prevent="saveSettings" style="display: flex; flex-direction: column; gap: 18px">
+          <div class="form-section">
+            <div class="form-section-head">
+              <span class="form-section-title">1. Synchronization Schedule &amp; Autonomous Master Switch</span>
+            </div>
 
-          <div class="form-row-3">
-            <div class="form-field">
-              <label><span>Sync Pipeline Cron Expression</span></label>
-              <input v-model="settingsMap.sync_cron_expr" class="input mono" @input="previewCron" />
-              <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px">
-                <button
-                  v-for="pr in cronPresets"
-                  :key="pr.expr"
-                  type="button"
-                  class="btn btn-xs"
-                  @click="settingsMap.sync_cron_expr = pr.expr; previewCron()"
-                >
-                  {{ pr.label }}
-                </button>
+            <div class="form-row-3">
+              <div class="form-field">
+                <label><span>Sync Pipeline Cron Expression</span></label>
+                <input v-model="settingsMap.sync_cron_expr" class="input mono" @input="previewCron" />
+                <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px">
+                  <button
+                    v-for="pr in cronPresets"
+                    :key="pr.expr"
+                    type="button"
+                    class="btn btn-xs"
+                    @click="settingsMap.sync_cron_expr = pr.expr; previewCron()"
+                  >
+                    {{ pr.label }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="form-field">
+                <label><span>Schedule Timezone (IANA)</span></label>
+                <SearchableSelect
+                  v-model="settingsMap.sync_timezone"
+                  :options="timezoneOptions"
+                  mono
+                  placeholder="Select IANA Timezone..."
+                  search-placeholder="Search city, region, or UTC offset..."
+                  @change="previewCron"
+                />
+                <span class="field-hint">Select from standard IANA timezones (with live UTC offset).</span>
+              </div>
+
+              <div class="form-field">
+                <label><span>Global Auto-Apply Master Switch</span></label>
+                <select v-model="settingsMap.global_auto_apply_enabled" class="select">
+                  <option value="true">Enabled (Normal Autonomous Operation)</option>
+                  <option value="false">Paused (Maintenance Window)</option>
+                </select>
+                <span class="field-hint">Pauses autonomous NETCONF pushes across all <code>auto_apply</code> peers.</span>
               </div>
             </div>
 
-            <div class="form-field">
-              <label><span>Schedule Timezone (IANA)</span></label>
-              <SearchableSelect
-                v-model="settingsMap.sync_timezone"
-                :options="timezoneOptions"
-                mono
-                placeholder="Select IANA Timezone..."
-                search-placeholder="Search city, region, or UTC offset..."
-                @change="previewCron"
-              />
-              <span class="field-hint">Select from standard IANA timezones (with live UTC offset).</span>
-            </div>
-
-            <div class="form-field">
-              <label><span>Global Auto-Apply Master Switch</span></label>
-              <select v-model="settingsMap.global_auto_apply_enabled" class="select">
-                <option value="true">Enabled (Normal Autonomous Operation)</option>
-                <option value="false">Paused (Maintenance Window)</option>
-              </select>
-              <span class="field-hint">Pauses autonomous NETCONF pushes across all <code>auto_apply</code> peers.</span>
+            <div class="card" style="background: var(--bg-surface); padding: 12px 16px">
+              <div style="display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 12.5px; margin-bottom: 6px">
+                <CalendarClock :size="15" />
+                <span>Next 5 Scheduled Execution Times</span>
+              </div>
+              <div class="mono" style="display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary)">
+                <span v-for="(ts, idx) in nextRunsPreview" :key="idx">{{ idx + 1 }}. {{ ts }}</span>
+              </div>
             </div>
           </div>
 
-          <div class="card" style="background: var(--bg-surface); padding: 12px 16px">
-            <div style="display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 12.5px; margin-bottom: 6px">
-              <CalendarClock :size="15" />
-              <span>Next 5 Scheduled Execution Times</span>
+          <div class="form-section">
+            <div class="form-section-head">
+              <span class="form-section-title">2. Global IRRd Server &amp; Dual-Tier `bgpq4` Concurrency</span>
+              <span class="form-section-desc">Independent per-host semaphores for Public vs Self-Hosted IRRd at 1,000–2,000 AS-SET scale</span>
             </div>
-            <div class="mono" style="display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary)">
-              <span v-for="(ts, idx) in nextRunsPreview" :key="idx">{{ idx + 1 }}. {{ ts }}</span>
+
+            <div class="form-row-3">
+              <div class="form-field">
+                <label>
+                  <span>IRRd Server (`bgpq4 -h`)</span>
+                  <button
+                    type="button"
+                    class="label-link"
+                    :disabled="testingIRRd"
+                    @click="testIRRd"
+                  >
+                    <Wifi :size="11" style="vertical-align: -1px; margin-right: 3px" />
+                    <span>{{ testingIRRd ? 'Testing...' : 'Test IRRd' }}</span>
+                  </button>
+                </label>
+                <input
+                  v-model="settingsMap.irr_server_host"
+                  class="input mono"
+                  placeholder="Blank = rr.ntt.net:43 (or e.g. 10.20.1.50:43)"
+                />
+                <span class="field-hint">Global IRRd host[:port] used unless overridden per customer.</span>
+              </div>
+
+              <div class="form-field">
+                <label><span>Default IPv4 Max Mask (`-4 -m`)</span></label>
+                <input
+                  v-model="settingsMap.irr_max_mask_v4"
+                  type="number"
+                  min="1"
+                  max="32"
+                  class="input mono"
+                  placeholder="24"
+                />
+                <span class="field-hint">Valid range 1–32 (standard `/24`).</span>
+              </div>
+
+              <div class="form-field">
+                <label><span>Default IPv6 Max Mask (`-6 -m`)</span></label>
+                <input
+                  v-model="settingsMap.irr_max_mask_v6"
+                  type="number"
+                  min="1"
+                  max="128"
+                  class="input mono"
+                  placeholder="48"
+                />
+                <span class="field-hint">Valid range 1–128 (standard `/48`).</span>
+              </div>
             </div>
+
+            <div class="form-row-2">
+              <div class="form-field">
+                <label><span>Public IRRd Max Concurrency</span></label>
+                <input
+                  v-model="settingsMap.irr_worker_concurrency"
+                  type="number"
+                  min="1"
+                  max="64"
+                  class="input mono"
+                />
+                <span class="field-hint">
+                  Per public registry (`rr.ntt.net`, `whois.radb.net`); recommended <strong>4–8</strong> to avoid TCP rate-limits.
+                </span>
+              </div>
+              <div class="form-field">
+                <label><span>Self-Hosted / Private IRRd Max Concurrency</span></label>
+                <input
+                  v-model="settingsMap.irr_private_worker_concurrency"
+                  type="number"
+                  min="1"
+                  max="128"
+                  class="input mono"
+                />
+                <span class="field-hint">
+                  Per internal IRRd (`10.x.x.x` or custom host); recommended <strong>16–64</strong> for 1K–2K AS-SETs.
+                </span>
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-field">
+                <label><span>`bgpq4` Command Timeout (Sec)</span></label>
+                <input v-model="settingsMap.irr_cmd_timeout_sec" type="number" min="5" class="input mono" />
+                <span class="field-hint">Recommended <strong>60–90s</strong> when resolving 40K–50K prefix AS-SETs.</span>
+              </div>
+              <div class="form-field">
+                <label><span>Retained `bgpq4` Revisions (`N`)</span></label>
+                <input v-model="settingsMap.irr_keep_revisions" type="number" min="1" class="input mono" />
+                <span class="field-hint">Change-only SHA-256 revisions archived per customer &amp; address family.</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <div class="form-section-head">
+              <span class="form-section-title">3. Router NETCONF Transport, Retention &amp; Webhook</span>
+            </div>
+
+            <div class="form-row-3">
+              <div class="form-field">
+                <label><span>Default Router Source / Loopback IP</span></label>
+                <input
+                  v-model="settingsMap.router_default_source_ip"
+                  class="input mono"
+                  placeholder="Blank = OS route default"
+                />
+                <span class="field-hint">Local source IP bound for SSH NETCONF sessions.</span>
+              </div>
+              <div class="form-field">
+                <label><span>Max Prefix Lines per Commit</span></label>
+                <input v-model="settingsMap.router_max_lines_per_commit" type="number" class="input mono" />
+              </div>
+              <div class="form-field">
+                <label><span>Retained Router Revisions (`M`)</span></label>
+                <input v-model="settingsMap.router_keep_revisions" type="number" class="input mono" />
+              </div>
+            </div>
+
+            <div class="form-row-3">
+              <div class="form-field">
+                <label><span>Daily Log Retention (Days)</span></label>
+                <input v-model="settingsMap.log_retention_days" type="number" class="input mono" />
+              </div>
+              <div class="form-field">
+                <label><span>Gzip Rotated Daily Logs</span></label>
+                <select v-model="settingsMap.log_compress_enabled" class="select">
+                  <option value="true">Enabled (.log.YYYY-MM-DD.gz)</option>
+                  <option value="false">Disabled (.log.YYYY-MM-DD)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label><span>Alert / Approval Webhook URL</span></label>
+                <input v-model="settingsMap.webhook_notify_url" class="input mono" placeholder="https://..." />
+              </div>
+            </div>
+          </div>
+
+          <div v-if="isAdmin" style="display: flex; justify-content: flex-end">
+            <button type="submit" class="btn btn-primary" :disabled="savingSettings">
+              <Save :size="15" />
+              <span>{{ savingSettings ? 'Applying...' : 'Save & Hot-Reload Settings' }}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <!-- PERSISTENT CRON & MANUAL PIPELINE EXECUTION HISTORY -->
+      <div id="pipeline-runs" class="card">
+        <div class="card-header-bar">
+          <div class="card-title-block">
+            <div style="display: flex; align-items: center; gap: 8px">
+              <Activity :size="16" style="color: var(--accent)" />
+              <strong>Scheduled Cron &amp; Manual Pipeline Execution History</strong>
+            </div>
+            <p>
+              Persistent execution audit of every scheduled Cron tick and manual pipeline run — verifies whether overnight scheduled tasks ran and how many customer IRR snapshots changed vs stayed identical
+            </p>
+          </div>
+
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+            <div class="search-input-wrap" style="width: 240px">
+              <Search :size="14" class="search-icon" />
+              <input
+                v-model="runSearch"
+                class="input input-sm"
+                placeholder="Search trace_id, summary..."
+              />
+            </div>
+            <select v-model="runTriggerFilter" class="select select-sm" style="width: auto">
+              <option value="">All Triggers</option>
+              <option value="scheduled">Scheduled Cron Only</option>
+              <option value="manual">Manual Triggers Only</option>
+            </select>
+            <button class="btn btn-sm" @click="loadPipelineRuns">
+              <RefreshCw :size="13" />
+              <span>Refresh</span>
+            </button>
           </div>
         </div>
 
-        <div class="form-section">
-          <div class="form-section-head">
-            <span class="form-section-title">2. Global IRRd Server &amp; `bgpq4` Engine Defaults</span>
-          </div>
-
-          <div class="form-row-3">
-            <div class="form-field">
-              <label>
-                <span>IRRd Server (`bgpq4 -h`)</span>
-                <button
-                  type="button"
-                  class="label-link"
-                  :disabled="testingIRRd"
-                  @click="testIRRd"
-                >
-                  <Wifi :size="11" style="vertical-align: -1px; margin-right: 3px" />
-                  <span>{{ testingIRRd ? 'Testing...' : 'Test IRRd' }}</span>
-                </button>
-              </label>
-              <input
-                v-model="settingsMap.irr_server_host"
-                class="input mono"
-                placeholder="Blank = rr.ntt.net:43 (or e.g. 10.20.1.50:43)"
-              />
-              <span class="field-hint">Global IRRd host[:port] used unless overridden per customer.</span>
-            </div>
-
-            <div class="form-field">
-              <label><span>Default IPv4 Max Mask (`-4 -m`)</span></label>
-              <input
-                v-model="settingsMap.irr_max_mask_v4"
-                type="number"
-                min="1"
-                max="32"
-                class="input mono"
-                placeholder="24"
-              />
-              <span class="field-hint">Valid range 1–32 (standard `/24`).</span>
-            </div>
-
-            <div class="form-field">
-              <label><span>Default IPv6 Max Mask (`-6 -m`)</span></label>
-              <input
-                v-model="settingsMap.irr_max_mask_v6"
-                type="number"
-                min="1"
-                max="128"
-                class="input mono"
-                placeholder="48"
-              />
-              <span class="field-hint">Valid range 1–128 (standard `/48`).</span>
-            </div>
-          </div>
-
-          <div class="form-row-3">
-            <div class="form-field">
-              <label><span>`bgpq4` Worker Concurrency</span></label>
-              <input v-model="settingsMap.irr_worker_concurrency" type="number" class="input mono" />
-            </div>
-            <div class="form-field">
-              <label><span>`bgpq4` Timeout (Sec)</span></label>
-              <input v-model="settingsMap.irr_cmd_timeout_sec" type="number" class="input mono" />
-            </div>
-            <div class="form-field">
-              <label><span>Retained `bgpq4` Revisions (`N`)</span></label>
-              <input v-model="settingsMap.irr_keep_revisions" type="number" class="input mono" />
-            </div>
-          </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Run #</th>
+                <th>Trigger</th>
+                <th>Started At</th>
+                <th>Duration</th>
+                <th>IRR Queries</th>
+                <th>IRR Snapshots (`vN` vs Unchanged)</th>
+                <th>Peers</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="!pagedPipelineRuns.length">
+                <td colspan="8" class="empty-cell">
+                  No pipeline executions recorded yet. Click <strong>Run Full Sync Pipeline</strong> in the top bar or wait for the next Cron tick.
+                </td>
+              </tr>
+              <tr v-for="r in pagedPipelineRuns" :key="r.id">
+                <td class="mono" :title="`Trace ID: ${r.trace_id}`">#{{ r.id }}</td>
+                <td>
+                  <span
+                    class="badge mono"
+                    :class="r.trigger_type === 'scheduled' ? 'badge-info' : 'badge-neutral'"
+                  >
+                    {{ r.trigger_type }}
+                  </span>
+                </td>
+                <td class="mono" style="font-size: 12px; white-space: nowrap">
+                  {{ new Date(r.started_at).toLocaleString() }}
+                </td>
+                <td class="mono">{{ formatDuration(r.duration_ms) }}</td>
+                <td class="mono" style="font-size: 12px">
+                  <span>{{ r.customers_total }} custs</span>
+                  <span style="color: var(--text-muted)">
+                    ({{ r.unique_queries }}/{{ r.jobs_total }} bgpq4)
+                  </span>
+                </td>
+                <td class="mono" style="font-size: 12px">
+                  <span style="color: var(--success)">+{{ r.snapshots_changed }} new vN</span>
+                  &middot;
+                  <span style="color: var(--text-secondary)">{{ r.snapshots_unchanged }} unchanged</span>
+                  <template v-if="r.snapshots_blocked > 0">
+                    &middot;
+                    <span style="color: var(--warning)">{{ r.snapshots_blocked }} blocked</span>
+                  </template>
+                </td>
+                <td class="mono" style="font-size: 12px">
+                  {{ r.peers_in_sync }} sync / {{ r.peers_auto_applied }} auto / {{ r.peers_pending }} pend
+                </td>
+                <td>
+                  <span
+                    class="badge"
+                    :class="
+                      r.status === 'succeeded'
+                        ? 'badge-success'
+                        : r.status === 'failed'
+                          ? 'badge-danger'
+                          : 'badge-info'
+                    "
+                    :title="r.summary"
+                  >
+                    {{ r.status }}
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
 
-        <div class="form-section">
-          <div class="form-section-head">
-            <span class="form-section-title">3. Router NETCONF Transport, Retention &amp; Webhook</span>
-          </div>
-
-          <div class="form-row-3">
-            <div class="form-field">
-              <label><span>Default Router Source / Loopback IP</span></label>
-              <input
-                v-model="settingsMap.router_default_source_ip"
-                class="input mono"
-                placeholder="Blank = OS route default"
-              />
-              <span class="field-hint">Local source IP bound for SSH NETCONF sessions.</span>
-            </div>
-            <div class="form-field">
-              <label><span>Max Prefix Lines per Commit</span></label>
-              <input v-model="settingsMap.router_max_lines_per_commit" type="number" class="input mono" />
-            </div>
-            <div class="form-field">
-              <label><span>Retained Router Revisions (`M`)</span></label>
-              <input v-model="settingsMap.router_keep_revisions" type="number" class="input mono" />
-            </div>
-          </div>
-
-          <div class="form-row-3">
-            <div class="form-field">
-              <label><span>Daily Log Retention (Days)</span></label>
-              <input v-model="settingsMap.log_retention_days" type="number" class="input mono" />
-            </div>
-            <div class="form-field">
-              <label><span>Gzip Rotated Daily Logs</span></label>
-              <select v-model="settingsMap.log_compress_enabled" class="select">
-                <option value="true">Enabled (.log.YYYY-MM-DD.gz)</option>
-                <option value="false">Disabled (.log.YYYY-MM-DD)</option>
-              </select>
-            </div>
-            <div class="form-field">
-              <label><span>Alert / Approval Webhook URL</span></label>
-              <input v-model="settingsMap.webhook_notify_url" class="input mono" placeholder="https://..." />
-            </div>
-          </div>
-        </div>
-
-        <div v-if="isAdmin" style="display: flex; justify-content: flex-end">
-          <button type="submit" class="btn btn-primary" :disabled="savingSettings">
-            <Save :size="15" />
-            <span>{{ savingSettings ? 'Applying...' : 'Save & Hot-Reload Settings' }}</span>
-          </button>
-        </div>
-      </form>
-    </div>
+        <PaginationBar
+          v-model:page="runPage"
+          v-model:page-size="runPageSize"
+          :total-items="filteredPipelineRuns.length"
+          item-label="pipeline runs"
+        />
+      </div>
+    </template>
 
     <!-- TAB 2: ROTATING LOGS (SEARCHABLE CUSTOMER DROPDOWN + LEVEL + PAGINATION) -->
     <div v-if="activeTab === 'logs'" class="card">

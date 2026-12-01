@@ -4,7 +4,7 @@
 
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Globe, History, RefreshCw, Search, Sliders, X } from 'lucide-vue-next'
+import { Clock, Globe, History, Info, RefreshCw, Search, Sliders, X } from 'lucide-vue-next'
 import MonacoDiffViewer from '../components/MonacoDiffViewer.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import SearchableSelect from '../components/SearchableSelect.vue'
@@ -34,6 +34,7 @@ watch([filterCustomerId, searchKeyword, snapStatusFilter], () => {
 // IRR Policy Modal (Select Customer via Searchable Dropdown)
 const showPolicyModal = ref(false)
 const policyCustomerId = ref<number>(0)
+const autoQueryOnSave = ref(true)
 const policyForm = ref({
   as_set_v4: '',
   as_set_v6: '',
@@ -41,8 +42,8 @@ const policyForm = ref({
   aggregate_enabled: true,
   max_mask_v4: '' as string | number,
   max_mask_v6: '' as string | number,
-  max_prefixes_v4: 2000,
-  max_prefixes_v6: 2000,
+  max_prefixes_v4: 100000,
+  max_prefixes_v6: 100000,
   drop_guard_pct: 80,
   extra_v4_lines: '',
   extra_v6_lines: '',
@@ -56,6 +57,12 @@ const revisions = ref<any[]>([])
 const fromVer = ref<number>(0)
 const toVer = ref<number>(0)
 const diffResult = ref<any>(null)
+
+const currentHistorySnap = computed(() => {
+  if (!selectedCustomer.value) return null
+  const fresh = customers.value.find((c) => c.id === selectedCustomer.value.id) || selectedCustomer.value
+  return getSnap(fresh, historyAF.value)
+})
 
 const customerFilterOptions = computed(() => [
   { value: 0, label: `All Customers (${customers.value.length})` },
@@ -147,8 +154,8 @@ function populatePolicyForm(c: any) {
     aggregate_enabled: Boolean(c.aggregate_enabled),
     max_mask_v4: c.max_mask_v4 && c.max_mask_v4 > 0 ? c.max_mask_v4 : '',
     max_mask_v6: c.max_mask_v6 && c.max_mask_v6 > 0 ? c.max_mask_v6 : '',
-    max_prefixes_v4: c.max_prefixes_v4 || 2000,
-    max_prefixes_v6: c.max_prefixes_v6 || 2000,
+    max_prefixes_v4: c.max_prefixes_v4 ?? 100000,
+    max_prefixes_v6: c.max_prefixes_v6 ?? 100000,
     drop_guard_pct: c.drop_guard_pct || 80,
     extra_v4_lines: parseLinesJSON(c.extra_prefixes_v4_json),
     extra_v6_lines: parseLinesJSON(c.extra_prefixes_v6_json),
@@ -162,6 +169,7 @@ function openPolicyModal(cust?: any) {
     router.push('/customers')
     return
   }
+  autoQueryOnSave.value = true
   policyCustomerId.value = target.id
   populatePolicyForm(target)
   showPolicyModal.value = true
@@ -201,9 +209,9 @@ async function saveIRRPolicy() {
     aggregate_enabled: policyForm.value.aggregate_enabled,
     max_mask_v4: Number.isFinite(parsedMaskV4) && parsedMaskV4 > 0 ? parsedMaskV4 : 0,
     max_mask_v6: Number.isFinite(parsedMaskV6) && parsedMaskV6 > 0 ? parsedMaskV6 : 0,
-    max_prefixes_v4: Number(policyForm.value.max_prefixes_v4),
-    max_prefixes_v6: Number(policyForm.value.max_prefixes_v6),
-    drop_guard_pct: Number(policyForm.value.drop_guard_pct),
+    max_prefixes_v4: Math.max(0, Number(policyForm.value.max_prefixes_v4) || 0),
+    max_prefixes_v6: Math.max(0, Number(policyForm.value.max_prefixes_v6) || 0),
+    drop_guard_pct: Number(policyForm.value.drop_guard_pct) || 80,
     extra_prefixes_v4_json: JSON.stringify(splitLines(policyForm.value.extra_v4_lines)),
     extra_prefixes_v6_json: JSON.stringify(splitLines(policyForm.value.extra_v6_lines)),
   }
@@ -213,9 +221,16 @@ async function saveIRRPolicy() {
       method: 'PUT',
       body: JSON.stringify(payload),
     })
-    notify(`IRR policy saved for ${target.customer_code}.`, 'success')
+    const shouldQuery = autoQueryOnSave.value && target.enabled
     showPolicyModal.value = false
     await loadData()
+
+    if (shouldQuery) {
+      notify(`IRR policy saved for ${target.customer_code} — querying live bgpq4 (v4+v6)...`, 'info')
+      await refreshIRR(target)
+    } else {
+      notify(`IRR policy saved for ${target.customer_code}.`, 'success')
+    }
   } catch (err: any) {
     notify(err.message, 'error')
   }
@@ -271,6 +286,11 @@ function getSnap(c: any, af: number) {
   return (c.snapshots || []).find((s: any) => s.address_family === af)
 }
 
+function formatDateTime(ts?: string | null): string {
+  if (!ts) return 'Never'
+  return new Date(ts).toLocaleString()
+}
+
 function resolveCustomerTarget(c: any, af: 4 | 6): string {
   const v4Set = (c.as_set_v4 || '').trim()
   const v6Set = (c.as_set_v6 || '').trim()
@@ -292,7 +312,7 @@ onMounted(loadData)
       <div>
         <h2 class="page-title">IRR Policies &amp; Prefix-List Snapshots</h2>
         <p class="page-subtitle">
-          Select an onboarded customer via searchable dropdown to configure <code>AS-SET</code> objects, IRRd <code>-h</code> overrides, <code>-m</code> mask limits, safety ceilings, and query live <code>bgpq4</code> Dual-Stack snapshots
+          Configure <code>AS-SET</code> objects, IRRd <code>-h</code> overrides, <code>-m</code> mask limits, and safety ceilings — automatically queries live <code>bgpq4</code> on save and on every scheduled Cron tick
         </p>
       </div>
       <button v-if="canWrite" class="btn btn-primary" @click="openPolicyModal()">
@@ -396,6 +416,21 @@ onMounted(loadData)
                       {{ getSnap(c, 4).fetch_status }}
                     </span>
                   </template>
+                  <div
+                    v-if="getSnap(c, 4).last_fetched_at"
+                    class="mono"
+                    style="font-size: 11px; color: var(--text-muted); margin-top: 3px"
+                  >
+                    <Clock :size="11" style="vertical-align: -1px; margin-right: 3px" />
+                    <span>Queried: {{ formatDateTime(getSnap(c, 4).last_fetched_at) }}</span>
+                  </div>
+                  <div
+                    v-if="getSnap(c, 4).error_message && !(getSnap(c, 4).latest_version_no === 0 && getSnap(c, 4).fetch_status === 'empty_blocked')"
+                    style="font-size: 11px; color: var(--warning); margin-top: 2px; max-width: 260px"
+                    :title="getSnap(c, 4).error_message"
+                  >
+                    {{ getSnap(c, 4).error_message }}
+                  </div>
                 </template>
                 <span v-else style="color: var(--text-muted)">Not queried yet</span>
               </td>
@@ -417,11 +452,29 @@ onMounted(loadData)
                       {{ getSnap(c, 6).fetch_status }}
                     </span>
                   </template>
+                  <div
+                    v-if="getSnap(c, 6).last_fetched_at"
+                    class="mono"
+                    style="font-size: 11px; color: var(--text-muted); margin-top: 3px"
+                  >
+                    <Clock :size="11" style="vertical-align: -1px; margin-right: 3px" />
+                    <span>Queried: {{ formatDateTime(getSnap(c, 6).last_fetched_at) }}</span>
+                  </div>
+                  <div
+                    v-if="getSnap(c, 6).error_message && !(getSnap(c, 6).latest_version_no === 0 && getSnap(c, 6).fetch_status === 'empty_blocked')"
+                    style="font-size: 11px; color: var(--warning); margin-top: 2px; max-width: 260px"
+                    :title="getSnap(c, 6).error_message"
+                  >
+                    {{ getSnap(c, 6).error_message }}
+                  </div>
                 </template>
                 <span v-else style="color: var(--text-muted)">Not queried yet</span>
               </td>
               <td class="mono" style="font-size: 12px">
-                <div>v4 Max: {{ c.max_prefixes_v4 }} &middot; v6 Max: {{ c.max_prefixes_v6 }}</div>
+                <div>
+                  v4 Max: {{ c.max_prefixes_v4 === 0 ? 'Unlimited' : c.max_prefixes_v4 }} &middot; v6 Max:
+                  {{ c.max_prefixes_v6 === 0 ? 'Unlimited' : c.max_prefixes_v6 }}
+                </div>
                 <div style="color: var(--text-muted)">
                   -m: /{{ c.max_mask_v4 || globalMaxMaskV4 }} &amp; /{{ c.max_mask_v6 || globalMaxMaskV6 }} &middot; Drop:
                   {{ c.drop_guard_pct }}%
@@ -604,20 +657,20 @@ onMounted(loadData)
 
             <div class="form-section">
               <div class="form-section-head">
-                <span class="form-section-title">3. Safety Guardrails &amp; Static Extra Prefixes</span>
-                <span class="form-section-desc">Protect border routers against route leaks or IRR registry drops</span>
+                <span class="form-section-title">3. Safety Guardrails &amp; Immediate Query</span>
+                <span class="form-section-desc">Supports 40K–50K+ large transit AS-SETs (`0` = unlimited ceiling)</span>
               </div>
 
               <div class="form-row-3">
                 <div class="form-field">
                   <label><span>IPv4 Prefix Ceiling</span></label>
-                  <input v-model.number="policyForm.max_prefixes_v4" type="number" min="1" class="input mono" />
-                  <span class="field-hint">Supports 1K–15K+ routes per customer.</span>
+                  <input v-model.number="policyForm.max_prefixes_v4" type="number" min="0" class="input mono" />
+                  <span class="field-hint">Default 100000 (`0` = unlimited ceiling).</span>
                 </div>
                 <div class="form-field">
                   <label><span>IPv6 Prefix Ceiling</span></label>
-                  <input v-model.number="policyForm.max_prefixes_v6" type="number" min="1" class="input mono" />
-                  <span class="field-hint">Maximum resolved IPv6 prefixes allowed.</span>
+                  <input v-model.number="policyForm.max_prefixes_v6" type="number" min="0" class="input mono" />
+                  <span class="field-hint">Default 100000 (`0` = unlimited ceiling).</span>
                 </div>
                 <div class="form-field">
                   <label><span>Sudden Drop Guard (%)</span></label>
@@ -648,12 +701,24 @@ onMounted(loadData)
                   <span class="field-hint">One IPv6 CIDR per line; merged with <code>bgpq4 -6</code> output.</span>
                 </div>
               </div>
+
+              <label class="choice-card" :class="{ 'is-checked': autoQueryOnSave }">
+                <input v-model="autoQueryOnSave" type="checkbox" />
+                <span class="choice-card-body">
+                  <span class="choice-card-title">Query Live IRR (`bgpq4` v4+v6) Immediately After Saving</span>
+                  <span class="choice-card-sub">
+                    Automatically runs <code>bgpq4 -4</code> and <code>bgpq4 -6</code> right after saving so prefix snapshots appear immediately.
+                  </span>
+                </span>
+              </label>
             </div>
           </div>
 
           <div class="modal-footer">
             <button type="button" class="btn" @click="showPolicyModal = false">Cancel</button>
-            <button type="submit" class="btn btn-primary">Save IRR Policy</button>
+            <button type="submit" class="btn btn-primary">
+              {{ autoQueryOnSave ? 'Save & Query v4+v6' : 'Save IRR Policy' }}
+            </button>
           </div>
         </form>
       </div>
@@ -705,6 +770,38 @@ onMounted(loadData)
         </div>
 
         <div class="modal-body">
+          <div
+            v-if="currentHistorySnap"
+            class="card"
+            style="background: var(--bg-subtle); padding: 10px 14px; margin-bottom: 12px; font-size: 12.5px"
+          >
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                <Clock :size="14" style="color: var(--accent)" />
+                <strong>Last Queried (`bgpq4 -{{ historyAF }}`):</strong>
+                <span class="mono">{{ formatDateTime(currentHistorySnap.last_fetched_at) }}</span>
+                <span
+                  class="badge"
+                  :class="currentHistorySnap.fetch_status === 'ok' ? 'badge-success' : 'badge-warning'"
+                >
+                  {{ currentHistorySnap.fetch_status }}
+                </span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px">
+                <Info :size="13" />
+                <span>
+                  Change-only archiving: new <code>vN</code> revisions are created only when SHA-256 prefix content changes (<code>+0/-0</code> Cron runs update <strong>Last Queried</strong>).
+                </span>
+              </div>
+            </div>
+            <div
+              v-if="currentHistorySnap.error_message"
+              style="margin-top: 6px; color: var(--warning); font-size: 12px"
+            >
+              <strong>Safeguard / Query Note:</strong> {{ currentHistorySnap.error_message }}
+            </div>
+          </div>
+
           <div v-if="!revisions.length" class="empty-cell">
             No historical <code>bgpq4</code> revisions recorded for IPv{{ historyAF }} yet.
           </div>

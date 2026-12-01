@@ -592,12 +592,12 @@ func (r *Repository) SaveBlockedIRRSnapshot(ctx context.Context, customerID uint
 	err := r.db.WithContext(ctx).Where("customer_id = ? AND address_family = ?", customerID, af).First(&snap).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		snap = model.IRRSnapshot{
-			CustomerID:      customerID,
-			AddressFamily:   af,
-			QueryTarget:     queryTarget,
-			FetchStatus:     status,
-			ErrorMessage:    errMsg,
-			LastFetchedAt:   &now,
+			CustomerID:    customerID,
+			AddressFamily: af,
+			QueryTarget:   queryTarget,
+			FetchStatus:   status,
+			ErrorMessage:  errMsg,
+			LastFetchedAt: &now,
 		}
 		return r.db.WithContext(ctx).Create(&snap).Error
 	}
@@ -1105,6 +1105,46 @@ func (r *Repository) ListAuditLogs(ctx context.Context, keyword string, limit in
 		)
 	}
 	var list []model.AuditLog
+	err := q.Order("id DESC").Limit(limit).Find(&list).Error
+	return list, err
+}
+
+// --- Scheduled & Manual Pipeline Execution History ---
+
+func (r *Repository) CreatePipelineRun(ctx context.Context, run *model.PipelineRun) error {
+	return r.db.WithContext(ctx).Create(run).Error
+}
+
+func (r *Repository) FinishPipelineRun(ctx context.Context, run *model.PipelineRun, keepMax int) error {
+	if err := r.db.WithContext(ctx).Save(run).Error; err != nil {
+		return err
+	}
+	if keepMax > 0 {
+		var oldIDs []uint64
+		if err := r.db.WithContext(ctx).Model(&model.PipelineRun{}).
+			Order("id DESC").
+			Offset(keepMax).
+			Pluck("id", &oldIDs).Error; err == nil && len(oldIDs) > 0 {
+			_ = r.db.WithContext(ctx).Where("id IN ?", oldIDs).Delete(&model.PipelineRun{}).Error
+		}
+	}
+	return nil
+}
+
+func (r *Repository) ListPipelineRuns(ctx context.Context, keyword string, limit int) ([]model.PipelineRun, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 2000 {
+		limit = 2000
+	}
+	q := r.db.WithContext(ctx).Model(&model.PipelineRun{})
+	kw := strings.TrimSpace(keyword)
+	if kw != "" {
+		like := "%" + kw + "%"
+		q = q.Where("trace_id LIKE ? OR trigger_type LIKE ? OR status LIKE ? OR summary LIKE ?", like, like, like, like)
+	}
+	var list []model.PipelineRun
 	err := q.Order("id DESC").Limit(limit).Find(&list).Error
 	return list, err
 }

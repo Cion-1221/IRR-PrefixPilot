@@ -16,6 +16,7 @@ const { notify } = useToast()
 
 const customers = ref<any[]>([])
 const loading = ref(false)
+const queryingCustId = ref<number | null>(null)
 const searchQuery = ref('')
 const statusFilter = ref<'' | 'enabled' | 'disabled'>('')
 const asnModeFilter = ref<'' | 'shared' | 'dual'>('')
@@ -28,11 +29,14 @@ watch([searchQuery, statusFilter, asnModeFilter], () => {
 
 const showCustModal = ref(false)
 const editingCustomer = ref<any | null>(null)
+const autoQueryOnSave = ref(true)
 const custForm = ref({
   customer_code: '',
   customer_name: '',
   asn: 65001,
   asn_v6: '' as string | number,
+  as_set_v4: '',
+  as_set_v6: '',
   remark: '',
   enabled: true,
 })
@@ -46,7 +50,7 @@ const filteredCustomers = computed(() => {
     if (asnModeFilter.value === 'dual' && !isDual) return false
     if (asnModeFilter.value === 'shared' && isDual) return false
     if (kw) {
-      const hay = `${c.customer_code} ${c.customer_name} AS${c.asn} ${c.asn} ${c.asn_v6 || ''} ${c.remark || ''}`.toLowerCase()
+      const hay = `${c.customer_code} ${c.customer_name} AS${c.asn} ${c.asn} ${c.asn_v6 || ''} ${c.as_set_v4 || ''} ${c.as_set_v6 || ''} ${c.remark || ''}`.toLowerCase()
       if (!hay.includes(kw)) return false
     }
     return true
@@ -72,11 +76,14 @@ async function loadCustomers() {
 
 function openNewCustomer() {
   editingCustomer.value = null
+  autoQueryOnSave.value = true
   custForm.value = {
     customer_code: '',
     customer_name: '',
     asn: 65001,
     asn_v6: '',
+    as_set_v4: '',
+    as_set_v6: '',
     remark: '',
     enabled: true,
   }
@@ -85,11 +92,14 @@ function openNewCustomer() {
 
 function openEditCustomer(c: any) {
   editingCustomer.value = c
+  autoQueryOnSave.value = true
   custForm.value = {
     customer_code: c.customer_code,
     customer_name: c.customer_name,
     asn: c.asn,
     asn_v6: c.asn_v6 && c.asn_v6 > 0 ? c.asn_v6 : '',
+    as_set_v4: c.as_set_v4 || '',
+    as_set_v6: c.as_set_v6 || '',
     remark: c.remark || '',
     enabled: Boolean(c.enabled),
   }
@@ -100,27 +110,23 @@ async function saveCustomer() {
   const parsedV6ASN = Number(custForm.value.asn_v6)
   const baseIRR = editingCustomer.value
     ? {
-        as_set_v4: editingCustomer.value.as_set_v4 || '',
-        as_set_v6: editingCustomer.value.as_set_v6 || '',
         irr_server: editingCustomer.value.irr_server || '',
         aggregate_enabled: editingCustomer.value.aggregate_enabled ?? true,
         max_mask_v4: editingCustomer.value.max_mask_v4 || 0,
         max_mask_v6: editingCustomer.value.max_mask_v6 || 0,
-        max_prefixes_v4: editingCustomer.value.max_prefixes_v4 || 2000,
-        max_prefixes_v6: editingCustomer.value.max_prefixes_v6 || 2000,
+        max_prefixes_v4: editingCustomer.value.max_prefixes_v4 ?? 100000,
+        max_prefixes_v6: editingCustomer.value.max_prefixes_v6 ?? 100000,
         drop_guard_pct: editingCustomer.value.drop_guard_pct || 80,
         extra_prefixes_v4_json: editingCustomer.value.extra_prefixes_v4_json || '[]',
         extra_prefixes_v6_json: editingCustomer.value.extra_prefixes_v6_json || '[]',
       }
     : {
-        as_set_v4: '',
-        as_set_v6: '',
         irr_server: '',
         aggregate_enabled: true,
         max_mask_v4: 0,
         max_mask_v6: 0,
-        max_prefixes_v4: 2000,
-        max_prefixes_v6: 2000,
+        max_prefixes_v4: 100000,
+        max_prefixes_v6: 100000,
         drop_guard_pct: 80,
         extra_prefixes_v4_json: '[]',
         extra_prefixes_v6_json: '[]',
@@ -132,26 +138,48 @@ async function saveCustomer() {
     customer_name: custForm.value.customer_name.trim(),
     asn: Number(custForm.value.asn),
     asn_v6: Number.isFinite(parsedV6ASN) && parsedV6ASN > 0 ? parsedV6ASN : 0,
+    as_set_v4: custForm.value.as_set_v4.trim(),
+    as_set_v6: custForm.value.as_set_v6.trim(),
     remark: custForm.value.remark.trim(),
     enabled: custForm.value.enabled,
   }
 
   try {
+    let saved: any
     if (editingCustomer.value) {
-      await apiRequest(`/customers/${editingCustomer.value.id}`, {
+      saved = await apiRequest(`/customers/${editingCustomer.value.id}`, {
         method: 'PUT',
         body: JSON.stringify(payload),
       })
-      notify('Customer profile updated.', 'success')
     } else {
-      await apiRequest('/customers', {
+      saved = await apiRequest('/customers', {
         method: 'POST',
         body: JSON.stringify(payload),
       })
-      notify('Customer created. Select it in IRR Policies or BGP Peer Templates.', 'success')
     }
+
+    const shouldQuery = autoQueryOnSave.value && payload.enabled && saved?.id
     showCustModal.value = false
     await loadCustomers()
+
+    if (shouldQuery) {
+      queryingCustId.value = saved.id
+      notify(`Customer ${payload.customer_code} saved — querying live bgpq4 (v4+v6)...`, 'info')
+      try {
+        const res = await apiRequest<{ outcomes: any[] }>(`/customers/${saved.id}/refresh-irr`, { method: 'POST' })
+        const summary = (res.outcomes || [])
+          .map((o) => `IPv${o.AddressFamily}: ${o.PrefixCount} pfxs (${o.Status})`)
+          .join(' | ')
+        notify(`${payload.customer_code} IRR queried — ${summary}`, 'success')
+        await loadCustomers()
+      } catch (qErr: any) {
+        notify(`Customer saved, but initial bgpq4 query failed: ${qErr.message}`, 'error')
+      } finally {
+        queryingCustId.value = null
+      }
+    } else {
+      notify(editingCustomer.value ? 'Customer profile updated.' : 'Customer created.', 'success')
+    }
   } catch (err: any) {
     notify(err.message, 'error')
   }
@@ -177,7 +205,7 @@ onMounted(loadCustomers)
       <div>
         <h2 class="page-title">Customers Directory</h2>
         <p class="page-subtitle">
-          Centralized master registry for downstream BGP customers and Autonomous System Numbers — referenced via searchable dropdowns across IRR Policies, BGP Peer Templates, Diff Console, and Logs
+          Centralized master registry for downstream BGP customers and Autonomous System Numbers — supports IRR-only prefix tracking without BGP peer creation
         </p>
       </div>
       <button v-if="canWrite" class="btn btn-primary" @click="openNewCustomer">
@@ -195,7 +223,7 @@ onMounted(loadCustomers)
       <div class="card">
         <div class="metric-title">Active Accounts</div>
         <div class="metric-value">{{ enabledCount }}</div>
-        <div class="metric-sub">Eligible for IRR sync &amp; BGP templates</div>
+        <div class="metric-sub">Included in scheduled IRR Cron sync</div>
       </div>
       <div class="card">
         <div class="metric-title">Separate IPv4 / IPv6 ASNs</div>
@@ -210,7 +238,7 @@ onMounted(loadCustomers)
         <input
           v-model="searchQuery"
           class="input input-sm"
-          placeholder="Search customer code, organization, ASN, remark..."
+          placeholder="Search customer code, organization, ASN, AS-SET..."
         />
       </div>
       <div class="filter-group">
@@ -244,6 +272,7 @@ onMounted(loadCustomers)
               <th>Organization / Full Name</th>
               <th>Primary ASN (IPv4)</th>
               <th>IPv6 ASN Mode</th>
+              <th>IRR Object (`AS-SET`)</th>
               <th>Service Remark</th>
               <th>Status</th>
               <th>Actions</th>
@@ -251,7 +280,7 @@ onMounted(loadCustomers)
           </thead>
           <tbody>
             <tr v-if="!pagedCustomers.length">
-              <td colspan="7" class="empty-cell">
+              <td colspan="8" class="empty-cell">
                 No customer records match your filter. Click <strong>New Customer</strong> to register a downstream customer.
               </td>
             </tr>
@@ -272,6 +301,10 @@ onMounted(loadCustomers)
                   <span style="color: var(--text-muted)">AS{{ c.asn }}</span>
                   <span class="badge badge-neutral" style="margin-left: 6px">Shared v4+v6</span>
                 </template>
+              </td>
+              <td class="mono">
+                <span>{{ c.as_set_v4 || `AS${c.asn}` }}</span>
+                <span v-if="queryingCustId === c.id" class="badge badge-info" style="margin-left: 6px">Querying...</span>
               </td>
               <td style="color: var(--text-secondary)">{{ c.remark || '-' }}</td>
               <td>
@@ -330,7 +363,7 @@ onMounted(loadCustomers)
             <div>
               <h3 class="modal-title">{{ editingCustomer ? 'Edit Customer Profile' : 'Create New Customer' }}</h3>
               <p class="modal-subtitle">
-                Define master customer identity and ASN — configure IRR policies and BGP sessions in their dedicated modules
+                Register downstream customer identity, ASN, and optional AS-SET — automatically queries live bgpq4 upon saving
               </p>
             </div>
           </div>
@@ -362,8 +395,8 @@ onMounted(loadCustomers)
 
             <div class="form-section">
               <div class="form-section-head">
-                <span class="form-section-title">2. Autonomous System Numbers (ASN)</span>
-                <span class="form-section-desc">Single Dual-Stack ASN or separate v4/v6 ASNs</span>
+                <span class="form-section-title">2. Autonomous System &amp; IRR `AS-SET`</span>
+                <span class="form-section-desc">Supports Dual-Stack ASN and optional AS-SET quick entry</span>
               </div>
               <div class="form-row-2">
                 <div class="form-field">
@@ -383,23 +416,64 @@ onMounted(loadCustomers)
                   <span class="field-hint">Fill only if the customer peers IPv6 under a different ASN.</span>
                 </div>
               </div>
+
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label><span>IPv4 / Shared `AS-SET`</span></label>
+                  <input
+                    v-model="custForm.as_set_v4"
+                    class="input mono"
+                    placeholder="Optional (e.g. AS-EXAMPLE; blank queries AS<ASN>)"
+                  />
+                  <span class="field-hint">Advanced IRRd -h, -m, and ceilings can be tuned in IRR Policies.</span>
+                </div>
+                <div class="form-field">
+                  <label>
+                    <span>IPv6 `AS-SET`</span>
+                    <button
+                      v-if="custForm.as_set_v4"
+                      type="button"
+                      class="label-link"
+                      @click="custForm.as_set_v6 = custForm.as_set_v4"
+                    >
+                      Copy IPv4 AS-SET
+                    </button>
+                  </label>
+                  <input
+                    v-model="custForm.as_set_v6"
+                    class="input mono"
+                    placeholder="Optional (blank reuses IPv4 AS-SET or v6 ASN)"
+                  />
+                  <span class="field-hint">Leave blank to reuse the shared Dual-Stack AS-SET.</span>
+                </div>
+              </div>
             </div>
 
             <div class="form-section">
               <div class="form-section-head">
-                <span class="form-section-title">3. Notes &amp; Operational Status</span>
+                <span class="form-section-title">3. Notes &amp; Immediate IRR Sync</span>
               </div>
               <div class="form-field">
                 <label><span>Service Remark</span></label>
                 <input v-model="custForm.remark" class="input" placeholder="Optional circuit ID, account note, or NOC contact" />
               </div>
 
+              <label class="choice-card" :class="{ 'is-checked': autoQueryOnSave }">
+                <input v-model="autoQueryOnSave" type="checkbox" />
+                <span class="choice-card-body">
+                  <span class="choice-card-title">Query Live IRR (`bgpq4` v4+v6) Immediately After Saving</span>
+                  <span class="choice-card-sub">
+                    Populates IPv4 and IPv6 prefix-list v1 snapshots right away — even if no BGP Peer is created yet.
+                  </span>
+                </span>
+              </label>
+
               <label class="choice-card" :class="{ 'is-checked': custForm.enabled }">
                 <input v-model="custForm.enabled" type="checkbox" />
                 <span class="choice-card-body">
                   <span class="choice-card-title">Customer Account Enabled</span>
                   <span class="choice-card-sub">
-                    Allow scheduled <code>bgpq4</code> synchronization and selection in BGP Peer Turn-Up templates.
+                    Include in scheduled Cron <code>bgpq4</code> synchronization and BGP Peer Turn-Up templates.
                   </span>
                 </span>
               </label>

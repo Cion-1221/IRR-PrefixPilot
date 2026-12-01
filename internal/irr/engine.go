@@ -25,6 +25,25 @@ import (
 var (
 	targetFormatRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:_-]{0,126}$`)
 	hostFormatRe   = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,110}[A-Za-z0-9])?$`)
+
+	publicIRRDomains = []string{
+		"rr.ntt.net",
+		"whois.radb.net",
+		"radb.net",
+		"rr.level3.net",
+		"whois.altdb.net",
+		"altdb.net",
+		"rr.arin.net",
+		"whois.arin.net",
+		"whois.ripe.net",
+		"rr.apnic.net",
+		"whois.apnic.net",
+		"rr.lacnic.net",
+		"rr.afrinic.net",
+		"irr.bboi.net",
+		"whois.bgpmon.net",
+		"tc.net",
+	}
 )
 
 // CommandRunner abstracts subprocess execution so unit tests can mock bgpq4 deterministically.
@@ -43,7 +62,7 @@ func (execRunner) Run(ctx context.Context, bin string, args ...string) ([]byte, 
 	return stdout.Bytes(), stderr.Bytes(), err
 }
 
-// Engine manages concurrent bgpq4 execution, canonical prefix merging, and triple safety guards.
+// Engine manages concurrent bgpq4 execution, query deduplication, canonical prefix merging, and triple safety guards.
 type Engine struct {
 	bgpq4Path string
 	runner    CommandRunner
@@ -65,11 +84,19 @@ func NewEngine(bgpq4Path string, runner CommandRunner) *Engine {
 
 // Options holds runtime IRR query parameters loaded from dynamic system_settings.
 type Options struct {
-	DefaultServer    string // Optional global IRRd server host[:port] passed to bgpq4 -h ("" = bgpq4 default rr.ntt.net:43)
-	DefaultMaxMaskV4 int    // Default IPv4 -m mask length (1-32; fallback 24)
-	DefaultMaxMaskV6 int    // Default IPv6 -m mask length (1-128; fallback 48)
-	Concurrency      int
-	TimeoutSec       int
+	DefaultServer      string // Optional global IRRd server host[:port] passed to bgpq4 -h ("" = bgpq4 default rr.ntt.net:43)
+	DefaultMaxMaskV4   int    // Default IPv4 -m mask length (1-32; fallback 24)
+	DefaultMaxMaskV6   int    // Default IPv6 -m mask length (1-128; fallback 48)
+	Concurrency        int    // Max concurrent bgpq4 workers per public IRRd server (default 6)
+	PrivateConcurrency int    // Max concurrent bgpq4 workers per self-hosted/private IRRd server (fallback to Concurrency if <= 0)
+	TimeoutSec         int    // Per-command timeout in seconds (default 60)
+	MaxRetries         int    // Automatic retries on transient bgpq4 execution/network failures (0 = single attempt)
+}
+
+// BatchStats reports job and deduplicated query execution counts for a FetchStream batch.
+type BatchStats struct {
+	TotalJobs     int
+	UniqueQueries int
 }
 
 // FetchOutcome represents the evaluated result of a single customer + address family IRR lookup.
@@ -81,13 +108,43 @@ type FetchOutcome struct {
 	EffectiveServer    string
 	EffectiveMaxMask   int
 	PrefixCount        int
-	CanonicalText      string
+	CanonicalText      string `json:"-"`
 	SHA256             string
 	Status             string // ok | empty_blocked | exceed_limit_blocked | drop_guard_blocked | cmd_error
 	BlockedOverwrite   bool   // true for empty_blocked, exceed_limit_blocked, cmd_error
 	DropGuardTriggered bool   // true when drop ratio exceeds DropGuardPct (forces manual approval)
 	DurationMs         int64
 	ErrorMessage       string
+}
+
+// IsPublicIRRServer returns true when the target IRRd endpoint is a shared public registry
+// (such as rr.ntt.net, whois.radb.net, RIPE, ARIN, APNIC, etc.) that requires conservative TCP concurrency,
+// and false for private IP addresses or custom self-hosted IRRd instances.
+func IsPublicIRRServer(rawHost string) bool {
+	s := strings.TrimSpace(rawHost)
+	if s == "" {
+		return true // Empty uses bgpq4 built-in default rr.ntt.net:43
+	}
+	host := s
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" || host == "localhost" {
+		return false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+			return false
+		}
+		return false
+	}
+	for _, pub := range publicIRRDomains {
+		if host == pub || strings.HasSuffix(host, "."+pub) {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolveMaxMask returns the effective `bgpq4 -m` mask length for a customer and address family,
@@ -200,112 +257,172 @@ func ResolveQueryTarget(cust *model.Customer, af int) string {
 	return fmt.Sprintf("AS%d", cust.EffectiveASN(4))
 }
 
-// FetchCustomer executes bgpq4 for one customer and address family, merges extra static prefixes,
-// normalizes/sorts CIDRs, and enforces empty, max-prefix, and drop-ratio safeguards.
-func (e *Engine) FetchCustomer(
-	ctx context.Context,
-	cust *model.Customer,
-	af int,
-	prevPrefixCount int,
-	opts Options,
-) FetchOutcome {
-	start := time.Now()
-	target := ResolveQueryTarget(cust, af)
-	out := FetchOutcome{
-		CustomerID:    cust.ID,
-		CustomerCode:  cust.CustomerCode,
-		AddressFamily: af,
-		QueryTarget:   target,
-	}
+type rawQueryKey struct {
+	serverHost       string
+	effectiveServer  string
+	af               int
+	target           string
+	maxMask          int
+	aggregateEnabled bool
+}
 
-	if !targetFormatRe.MatchString(target) {
-		out.Status = model.FetchStatusCmdError
-		out.BlockedOverwrite = true
-		out.ErrorMessage = fmt.Sprintf("invalid IRR query target format %q", target)
-		return out
-	}
+type rawQueryResult struct {
+	irrPrefixes []string
+	durationMs  int64
+	errMsg      string
+	// Lazily shared canonicalization when customers have no extra static prefixes
+	sharedOnce          sync.Once
+	sharedNormalized    []netip.Prefix
+	sharedCanonicalText string
+	sharedSHA256        string
+	sharedNormErr       error
+}
 
-	rawServer := strings.TrimSpace(cust.IRRServer)
-	if rawServer == "" {
-		rawServer = strings.TrimSpace(opts.DefaultServer)
-	}
-	serverHost, srvErr := ValidateIRRServerHost(rawServer)
-	if srvErr != nil {
-		out.Status = model.FetchStatusCmdError
-		out.BlockedOverwrite = true
-		out.ErrorMessage = srvErr.Error()
-		return out
-	}
-	if serverHost != "" {
-		out.EffectiveServer = serverHost
-	} else {
-		out.EffectiveServer = "rr.ntt.net:43"
-	}
-
+func (e *Engine) executeRawQuery(ctx context.Context, q rawQueryKey, opts Options) rawQueryResult {
 	timeout := opts.TimeoutSec
 	if timeout <= 0 {
-		timeout = 45
+		timeout = 60
 	}
-	cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
-	defer cancel()
-
-	maxMask := ResolveMaxMask(cust, af, opts)
-	out.EffectiveMaxMask = maxMask
+	retries := opts.MaxRetries
+	if retries < 0 {
+		retries = 0
+	}
+	if retries > 3 {
+		retries = 3
+	}
 
 	var args []string
-	if serverHost != "" {
-		args = append(args, "-h", serverHost)
+	if q.serverHost != "" {
+		args = append(args, "-h", q.serverHost)
 	}
-	if af == 6 {
-		args = append(args, "-6", "-m", strconv.Itoa(maxMask))
+	if q.af == 6 {
+		args = append(args, "-6", "-m", strconv.Itoa(q.maxMask))
 	} else {
-		args = append(args, "-4", "-m", strconv.Itoa(maxMask))
+		args = append(args, "-4", "-m", strconv.Itoa(q.maxMask))
 	}
-	if cust.AggregateEnabled {
+	if q.aggregateEnabled {
 		args = append(args, "-A")
 	}
-	args = append(args, "-j", "-l", "ipp_prefixes", target)
+	args = append(args, "-j", "-l", "ipp_prefixes", q.target)
 
-	stdout, stderr, runErr := e.runner.Run(cmdCtx, e.bgpq4Path, args...)
-	out.DurationMs = time.Since(start).Milliseconds()
+	start := time.Now()
+	var stdout, stderr []byte
+	var runErr error
 
+	for attempt := 0; attempt <= retries; attempt++ {
+		if ctx.Err() != nil {
+			return rawQueryResult{
+				durationMs: time.Since(start).Milliseconds(),
+				errMsg:     ctx.Err().Error(),
+			}
+		}
+		if attempt > 0 {
+			backoff := time.Duration(attempt*400) * time.Millisecond
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return rawQueryResult{
+					durationMs: time.Since(start).Milliseconds(),
+					errMsg:     ctx.Err().Error(),
+				}
+			case <-timer.C:
+			}
+		}
+
+		cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+		stdout, stderr, runErr = e.runner.Run(cmdCtx, e.bgpq4Path, args...)
+		cancel()
+		if runErr == nil {
+			break
+		}
+	}
+
+	durationMs := time.Since(start).Milliseconds()
 	if runErr != nil {
 		errDetail := strings.TrimSpace(string(stderr))
 		if errDetail == "" {
 			errDetail = runErr.Error()
 		}
-		out.Status = model.FetchStatusCmdError
-		out.BlockedOverwrite = true
-		out.ErrorMessage = fmt.Sprintf("bgpq4 execution failed: %s", truncateStr(errDetail, 400))
-		return out
+		return rawQueryResult{
+			durationMs: durationMs,
+			errMsg:     fmt.Sprintf("bgpq4 execution failed: %s", truncateStr(errDetail, 400)),
+		}
 	}
 
 	irrPrefixes, parseErr := parseBgpq4JSON(stdout)
 	if parseErr != nil {
+		return rawQueryResult{
+			durationMs: durationMs,
+			errMsg:     fmt.Sprintf("parse bgpq4 JSON output failed: %v", parseErr),
+		}
+	}
+	return rawQueryResult{
+		irrPrefixes: irrPrefixes,
+		durationMs:  durationMs,
+	}
+}
+
+func evaluateJobOutcome(cust *model.Customer, af int, prevPrefixCount int, q rawQueryKey, raw *rawQueryResult) FetchOutcome {
+	out := FetchOutcome{
+		CustomerID:       cust.ID,
+		CustomerCode:     cust.CustomerCode,
+		AddressFamily:    af,
+		QueryTarget:      q.target,
+		EffectiveServer:  q.effectiveServer,
+		EffectiveMaxMask: q.maxMask,
+		DurationMs:       raw.durationMs,
+	}
+
+	if raw.errMsg != "" {
 		out.Status = model.FetchStatusCmdError
 		out.BlockedOverwrite = true
-		out.ErrorMessage = fmt.Sprintf("parse bgpq4 JSON output failed: %v", parseErr)
+		out.ErrorMessage = raw.errMsg
 		return out
 	}
 
 	extraPrefixes := parseExtraPrefixesJSON(cust, af)
-	combined := make([]string, 0, len(irrPrefixes)+len(extraPrefixes))
-	combined = append(combined, irrPrefixes...)
-	combined = append(combined, extraPrefixes...)
+	var normalized []netip.Prefix
+	var canonicalText, sha string
 
-	normalized, normErr := iputil.NormalizeAndSortPrefixes(combined, af)
-	if normErr != nil {
-		out.Status = model.FetchStatusCmdError
-		out.BlockedOverwrite = true
-		out.ErrorMessage = fmt.Sprintf("prefix normalization failed: %v", normErr)
-		return out
+	if len(extraPrefixes) == 0 {
+		raw.sharedOnce.Do(func() {
+			raw.sharedNormalized, raw.sharedNormErr = iputil.NormalizeAndSortPrefixes(raw.irrPrefixes, af)
+			if raw.sharedNormErr == nil && len(raw.sharedNormalized) > 0 {
+				raw.sharedCanonicalText, raw.sharedSHA256 = iputil.FormatCanonical(raw.sharedNormalized)
+			}
+		})
+		if raw.sharedNormErr != nil {
+			out.Status = model.FetchStatusCmdError
+			out.BlockedOverwrite = true
+			out.ErrorMessage = fmt.Sprintf("prefix normalization failed: %v", raw.sharedNormErr)
+			return out
+		}
+		normalized = raw.sharedNormalized
+		canonicalText = raw.sharedCanonicalText
+		sha = raw.sharedSHA256
+	} else {
+		combined := make([]string, 0, len(raw.irrPrefixes)+len(extraPrefixes))
+		combined = append(combined, raw.irrPrefixes...)
+		combined = append(combined, extraPrefixes...)
+		var normErr error
+		normalized, normErr = iputil.NormalizeAndSortPrefixes(combined, af)
+		if normErr != nil {
+			out.Status = model.FetchStatusCmdError
+			out.BlockedOverwrite = true
+			out.ErrorMessage = fmt.Sprintf("prefix normalization failed: %v", normErr)
+			return out
+		}
+		if len(normalized) > 0 {
+			canonicalText, sha = iputil.FormatCanonical(normalized)
+		}
 	}
 
 	// Safeguard 1: Empty result interception
 	if len(normalized) == 0 {
 		out.Status = model.FetchStatusEmptyBlocked
 		out.BlockedOverwrite = true
-		out.ErrorMessage = fmt.Sprintf("zero valid prefixes returned for %s (empty safeguard triggered)", target)
+		out.ErrorMessage = fmt.Sprintf("zero valid prefixes returned for %s (empty safeguard triggered)", q.target)
 		return out
 	}
 
@@ -322,7 +439,6 @@ func (e *Engine) FetchCustomer(
 		return out
 	}
 
-	canonicalText, sha := iputil.FormatCanonical(normalized)
 	out.PrefixCount = len(normalized)
 	out.CanonicalText = canonicalText
 	out.SHA256 = sha
@@ -344,6 +460,69 @@ func (e *Engine) FetchCustomer(
 	return out
 }
 
+func buildJobQueryKey(cust *model.Customer, af int, opts Options) (rawQueryKey, *FetchOutcome) {
+	target := ResolveQueryTarget(cust, af)
+	if !targetFormatRe.MatchString(target) {
+		return rawQueryKey{}, &FetchOutcome{
+			CustomerID:       cust.ID,
+			CustomerCode:     cust.CustomerCode,
+			AddressFamily:    af,
+			QueryTarget:      target,
+			Status:           model.FetchStatusCmdError,
+			BlockedOverwrite: true,
+			ErrorMessage:     fmt.Sprintf("invalid IRR query target format %q", target),
+		}
+	}
+
+	rawServer := strings.TrimSpace(cust.IRRServer)
+	if rawServer == "" {
+		rawServer = strings.TrimSpace(opts.DefaultServer)
+	}
+	serverHost, srvErr := ValidateIRRServerHost(rawServer)
+	if srvErr != nil {
+		return rawQueryKey{}, &FetchOutcome{
+			CustomerID:       cust.ID,
+			CustomerCode:     cust.CustomerCode,
+			AddressFamily:    af,
+			QueryTarget:      target,
+			Status:           model.FetchStatusCmdError,
+			BlockedOverwrite: true,
+			ErrorMessage:     srvErr.Error(),
+		}
+	}
+	effectiveServer := "rr.ntt.net:43"
+	if serverHost != "" {
+		effectiveServer = serverHost
+	}
+	maxMask := ResolveMaxMask(cust, af, opts)
+
+	return rawQueryKey{
+		serverHost:       serverHost,
+		effectiveServer:  effectiveServer,
+		af:               af,
+		target:           target,
+		maxMask:          maxMask,
+		aggregateEnabled: cust.AggregateEnabled,
+	}, nil
+}
+
+// FetchCustomer executes bgpq4 for one customer and address family, merges extra static prefixes,
+// normalizes/sorts CIDRs, and enforces empty, max-prefix, and drop-ratio safeguards.
+func (e *Engine) FetchCustomer(
+	ctx context.Context,
+	cust *model.Customer,
+	af int,
+	prevPrefixCount int,
+	opts Options,
+) FetchOutcome {
+	qKey, invalidOut := buildJobQueryKey(cust, af, opts)
+	if invalidOut != nil {
+		return *invalidOut
+	}
+	raw := e.executeRawQuery(ctx, qKey, opts)
+	return evaluateJobOutcome(cust, af, prevPrefixCount, qKey, &raw)
+}
+
 // JobSpec describes one customer + address family lookup job for bounded batch execution.
 type JobSpec struct {
 	Customer        model.Customer
@@ -351,49 +530,183 @@ type JobSpec struct {
 	PrevPrefixCount int
 }
 
-// FetchBatch executes multiple IRR lookup jobs concurrently using a bounded worker pool.
-func (e *Engine) FetchBatch(ctx context.Context, jobs []JobSpec, opts Options) []FetchOutcome {
+type indexedJob struct {
+	index int
+	spec  JobSpec
+}
+
+type queryGroup struct {
+	key  rawQueryKey
+	jobs []indexedJob
+}
+
+// FetchStream executes IRR lookup jobs with:
+//  1. In-batch raw bgpq4 query deduplication across identical (IRRd server, AF, target, -m, -A) tuples.
+//  2. Dual-tier per-host concurrency semaphores separating Public IRRd servers (opts.Concurrency, default 6)
+//     from Self-Hosted / Private IRRd servers (opts.PrivateConcurrency, fallback opts.Concurrency).
+//  3. Streaming per-job delivery via `onResult(idx, outcome)` so callers can persist 50K-prefix snapshots
+//     immediately and discard `CanonicalText` without holding gigabytes in RAM.
+func (e *Engine) FetchStream(
+	ctx context.Context,
+	jobs []JobSpec,
+	opts Options,
+	onResult func(jobIndex int, outcome FetchOutcome),
+) BatchStats {
+	stats := BatchStats{TotalJobs: len(jobs)}
 	if len(jobs) == 0 {
-		return nil
-	}
-	workers := opts.Concurrency
-	if workers <= 0 {
-		workers = 6
-	}
-	if workers > len(jobs) {
-		workers = len(jobs)
+		return stats
 	}
 
-	results := make([]FetchOutcome, len(jobs))
-	jobCh := make(chan int, len(jobs))
-	for i := range jobs {
-		jobCh <- i
+	publicWorkers := opts.Concurrency
+	if publicWorkers <= 0 {
+		publicWorkers = 6
 	}
-	close(jobCh)
+	if publicWorkers > 64 {
+		publicWorkers = 64
+	}
+	privateWorkers := opts.PrivateConcurrency
+	if privateWorkers <= 0 {
+		privateWorkers = publicWorkers
+	}
+	if privateWorkers > 128 {
+		privateWorkers = 128
+	}
+
+	var cbMu sync.Mutex
+	emit := func(idx int, oc FetchOutcome) {
+		if onResult == nil {
+			return
+		}
+		cbMu.Lock()
+		onResult(idx, oc)
+		cbMu.Unlock()
+	}
+
+	groupIndex := make(map[rawQueryKey]int)
+	var groups []queryGroup
+	hostSems := make(map[string]chan struct{})
+
+	for i, job := range jobs {
+		qKey, invalidOut := buildJobQueryKey(&job.Customer, job.AddressFamily, opts)
+		if invalidOut != nil {
+			emit(i, *invalidOut)
+			continue
+		}
+		gIdx, exists := groupIndex[qKey]
+		if !exists {
+			gIdx = len(groups)
+			groupIndex[qKey] = gIdx
+			groups = append(groups, queryGroup{key: qKey})
+			if _, hasSem := hostSems[qKey.effectiveServer]; !hasSem {
+				limit := privateWorkers
+				if IsPublicIRRServer(qKey.effectiveServer) {
+					limit = publicWorkers
+				}
+				hostSems[qKey.effectiveServer] = make(chan struct{}, limit)
+			}
+		}
+		groups[gIdx].jobs = append(groups[gIdx].jobs, indexedJob{index: i, spec: job})
+	}
+
+	stats.UniqueQueries = len(groups)
+	if len(groups) == 0 {
+		return stats
+	}
+
+	maxPool := publicWorkers
+	if privateWorkers > maxPool {
+		maxPool = privateWorkers
+	}
+	if maxPool < 16 && len(hostSems) > 1 {
+		// Allow distinct IRRd hosts to make independent progress up to their respective per-host semaphores.
+		sumCap := 0
+		for _, sem := range hostSems {
+			sumCap += cap(sem)
+		}
+		if sumCap > maxPool {
+			maxPool = sumCap
+		}
+	}
+	if maxPool > 128 {
+		maxPool = 128
+	}
+	if maxPool > len(groups) {
+		maxPool = len(groups)
+	}
+
+	grpCh := make(chan int, len(groups))
+	for gIdx := range groups {
+		grpCh <- gIdx
+	}
+	close(grpCh)
 
 	var wg sync.WaitGroup
-	wg.Add(workers)
-	for w := 0; w < workers; w++ {
+	wg.Add(maxPool)
+	for w := 0; w < maxPool; w++ {
 		go func() {
 			defer wg.Done()
-			for idx := range jobCh {
+			for gIdx := range grpCh {
+				grp := groups[gIdx]
 				if ctx.Err() != nil {
-					results[idx] = FetchOutcome{
-						CustomerID:       jobs[idx].Customer.ID,
-						CustomerCode:     jobs[idx].Customer.CustomerCode,
-						AddressFamily:    jobs[idx].AddressFamily,
-						Status:           model.FetchStatusCmdError,
-						BlockedOverwrite: true,
-						ErrorMessage:     ctx.Err().Error(),
+					for _, ij := range grp.jobs {
+						emit(ij.index, FetchOutcome{
+							CustomerID:       ij.spec.Customer.ID,
+							CustomerCode:     ij.spec.Customer.CustomerCode,
+							AddressFamily:    ij.spec.AddressFamily,
+							QueryTarget:      grp.key.target,
+							EffectiveServer:  grp.key.effectiveServer,
+							EffectiveMaxMask: grp.key.maxMask,
+							Status:           model.FetchStatusCmdError,
+							BlockedOverwrite: true,
+							ErrorMessage:     ctx.Err().Error(),
+						})
 					}
 					continue
 				}
-				job := jobs[idx]
-				results[idx] = e.FetchCustomer(ctx, &job.Customer, job.AddressFamily, job.PrevPrefixCount, opts)
+
+				sem := hostSems[grp.key.effectiveServer]
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					for _, ij := range grp.jobs {
+						emit(ij.index, FetchOutcome{
+							CustomerID:       ij.spec.Customer.ID,
+							CustomerCode:     ij.spec.Customer.CustomerCode,
+							AddressFamily:    ij.spec.AddressFamily,
+							QueryTarget:      grp.key.target,
+							EffectiveServer:  grp.key.effectiveServer,
+							EffectiveMaxMask: grp.key.maxMask,
+							Status:           model.FetchStatusCmdError,
+							BlockedOverwrite: true,
+							ErrorMessage:     ctx.Err().Error(),
+						})
+					}
+					continue
+				}
+
+				raw := e.executeRawQuery(ctx, grp.key, opts)
+				<-sem
+
+				for _, ij := range grp.jobs {
+					oc := evaluateJobOutcome(&ij.spec.Customer, ij.spec.AddressFamily, ij.spec.PrevPrefixCount, grp.key, &raw)
+					emit(ij.index, oc)
+				}
 			}
 		}()
 	}
 	wg.Wait()
+	return stats
+}
+
+// FetchBatch executes multiple IRR lookup jobs concurrently and returns outcomes in input order.
+func (e *Engine) FetchBatch(ctx context.Context, jobs []JobSpec, opts Options) []FetchOutcome {
+	if len(jobs) == 0 {
+		return nil
+	}
+	results := make([]FetchOutcome, len(jobs))
+	e.FetchStream(ctx, jobs, opts, func(idx int, oc FetchOutcome) {
+		results[idx] = oc
+	})
 	return results
 }
 
