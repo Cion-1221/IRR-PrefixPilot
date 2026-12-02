@@ -34,6 +34,7 @@ const routers = ref<any[]>([])
 const logicalSystemsDict = ref<any[]>([])
 const routingInstancesDict = ref<any[]>([])
 const customers = ref<any[]>([])
+const irrPolicies = ref<any[]>([])
 const communities = ref<any[]>([])
 const profiles = ref<any[]>([])
 
@@ -74,7 +75,7 @@ watch(wizardRouterSearch, () => (wizardRouterPage.value = 1))
 watch([wizardCommSearch, wizardCommCategory], () => (wizardCommPage.value = 1))
 
 const wizardStepsMeta = [
-  { step: 1 as const, label: 'Customer & Router' },
+  { step: 1 as const, label: 'Customer, ASN & Policy' },
   { step: 2 as const, label: 'Context & Session' },
   { step: 3 as const, label: 'Communities & RTBH' },
   { step: 4 as const, label: 'Preview & Save' },
@@ -82,6 +83,9 @@ const wizardStepsMeta = [
 
 const form = ref({
   customer_id: 0,
+  peer_asn: 0,
+  irr_policy_id: 0,
+  shared_prefix_list: false,
   router_ids: [] as number[],
   product_profile_id: null as number | null,
   logical_system: '',
@@ -138,14 +142,136 @@ function slicePage<T>(list: T[], p: number, sz: number): T[] {
   return list.slice(start, start + sz)
 }
 
+function getCustomerASNs(c: any): Array<{ asn: number; asn_v6?: number; label?: string }> {
+  if (!c) return []
+  if (Array.isArray(c.asns) && c.asns.length > 0) {
+    return c.asns.filter((x: any) => Number(x.asn) > 0)
+  }
+  if (c.asns_json) {
+    try {
+      const parsed = JSON.parse(c.asns_json)
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.filter((x: any) => Number(x.asn) > 0)
+      }
+    } catch {
+      // fall through
+    }
+  }
+  if (c.asn > 0) {
+    return [{ asn: Number(c.asn), asn_v6: c.asn_v6 && c.asn_v6 > 0 ? Number(c.asn_v6) : 0 }]
+  }
+  return []
+}
+
+function formatCustomerASNSublabel(c: any): string {
+  const list = getCustomerASNs(c)
+  if (list.length > 1) {
+    return `${list.length} ASNs: ${list.map((a) => `AS${a.asn}`).join(', ')}`
+  }
+  if (c.asn_v6 && c.asn_v6 !== c.asn) {
+    return `v4 AS${c.asn} / v6 AS${c.asn_v6}`
+  }
+  return `AS${c.asn}`
+}
+
+const selectedWizardCustomer = computed(() => customers.value.find((c) => c.id === form.value.customer_id) || null)
+
+const wizardCustomerASNOptions = computed(() => {
+  const cust = selectedWizardCustomer.value
+  if (!cust) return []
+  const list = getCustomerASNs(cust)
+  const out: Array<{ asn: number; label: string }> = []
+  const seen = new Set<number>()
+  for (const item of list) {
+    if (item.asn > 0 && !seen.has(item.asn)) {
+      seen.add(item.asn)
+      const v6Info =
+        item.asn_v6 && item.asn_v6 > 0 && item.asn_v6 !== item.asn ? ` (Dual-Stack v6: AS${item.asn_v6})` : ''
+      const roleInfo = item.label ? ` — ${item.label}` : ''
+      out.push({ asn: item.asn, label: `AS${item.asn}${v6Info}${roleInfo}` })
+    }
+    if (
+      sessionStackMode.value === 'v6' &&
+      item.asn_v6 &&
+      item.asn_v6 > 0 &&
+      item.asn_v6 !== item.asn &&
+      !seen.has(item.asn_v6)
+    ) {
+      seen.add(item.asn_v6)
+      out.push({ asn: item.asn_v6, label: `AS${item.asn_v6} — Dedicated IPv6 ASN (paired with AS${item.asn})` })
+    }
+  }
+  return out
+})
+
+const wizardCustomerPolicies = computed(() =>
+  irrPolicies.value.filter((pol) => pol.customer_id === form.value.customer_id)
+)
+
+function formatPolicyOptionLabel(pol: any): string {
+  const target = pol.as_set_v4 || pol.as_set_v6 || `AS${pol.origin_asn || ''}`
+  const s4 = (pol.snapshots || []).find((s: any) => s.address_family === 4)
+  const s6 = (pol.snapshots || []).find((s: any) => s.address_family === 6)
+  const counts = `v4:${s4?.prefix_count ?? 0} / v6:${s6?.prefix_count ?? 0}`
+  const scope =
+    Array.isArray(pol.bound_asns) && pol.bound_asns.length > 0
+      ? `Bound: ${pol.bound_asns.map((a: number) => `AS${a}`).join(',')}`
+      : 'Shared'
+  const sharedTag = pol.shared_prefix_list ? ' · Shared PL' : ''
+  return `[${pol.policy_code}] ${target} (${counts} · ${scope}${sharedTag})`
+}
+
+function resolveBestPolicyForASN(customerId: number, peerASN: number): any | null {
+  const pols = irrPolicies.value.filter((p) => p.customer_id === customerId)
+  if (!pols.length) return null
+  if (peerASN > 0) {
+    const exact = pols.find((p) => Array.isArray(p.bound_asns) && p.bound_asns.includes(peerASN))
+    if (exact) return exact
+  }
+  const sharedDef = pols.find((p) => (!p.bound_asns || p.bound_asns.length === 0) && p.is_default)
+  if (sharedDef) return sharedDef
+  const anyShared = pols.find((p) => !p.bound_asns || p.bound_asns.length === 0)
+  return anyShared || pols[0]
+}
+
+function onWizardCustomerChange(val: any) {
+  const custId = Number(val)
+  const cust = customers.value.find((c) => c.id === custId)
+  if (!cust) return
+  const asnList = getCustomerASNs(cust)
+  const defaultASN = asnList[0]?.asn || cust.asn
+  form.value.peer_asn = defaultASN
+  const bestPol = resolveBestPolicyForASN(custId, defaultASN)
+  form.value.irr_policy_id = bestPol?.id || 0
+  form.value.shared_prefix_list = Boolean(bestPol?.shared_prefix_list)
+}
+
+function onWizardPeerASNChange() {
+  if (editingPeerId.value) return
+  const bestPol = resolveBestPolicyForASN(form.value.customer_id, form.value.peer_asn)
+  if (bestPol) {
+    form.value.irr_policy_id = bestPol.id
+    form.value.shared_prefix_list = Boolean(bestPol.shared_prefix_list)
+  }
+}
+
+function onWizardPolicyChange() {
+  const pol = irrPolicies.value.find((p) => p.id === form.value.irr_policy_id)
+  if (pol) {
+    form.value.shared_prefix_list = Boolean(pol.shared_prefix_list)
+  }
+}
+
 // Searchable dropdown options
 const customerFilterOptions = computed(() => [
   { value: 0, label: `All Customers (${customers.value.length})` },
   ...customers.value.map((c) => ({
     value: c.id,
     label: `${c.customer_code} — ${c.customer_name}`,
-    sublabel: c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`,
-    keywords: `AS${c.asn} ${c.asn_v6 || ''} ${c.as_set_v4 || ''}`,
+    sublabel: formatCustomerASNSublabel(c),
+    keywords: getCustomerASNs(c)
+      .map((a) => `AS${a.asn} ${a.asn} ${a.asn_v6 || ''} ${a.label || ''}`)
+      .join(' '),
   })),
 ])
 
@@ -153,10 +279,12 @@ const customerWizardOptions = computed(() =>
   customers.value.map((c) => ({
     value: c.id,
     label: `${c.customer_code} — ${c.customer_name}`,
-    sublabel: `${c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`} · ${
-      c.as_set_v4 || `AS${c.asn}`
+    sublabel: `${formatCustomerASNSublabel(c)} · ${(c.irr_policies || []).length || 1} IRR Polic${
+      ((c.irr_policies || []).length || 1) > 1 ? 'ies' : 'y'
     }`,
-    keywords: `AS${c.asn} ${c.asn_v6 || ''} ${c.as_set_v4 || ''} ${c.as_set_v6 || ''}`,
+    keywords: getCustomerASNs(c)
+      .map((a) => `AS${a.asn} ${a.asn} ${a.asn_v6 || ''} ${a.label || ''}`)
+      .join(' '),
   }))
 )
 
@@ -247,13 +375,17 @@ const filterLSYSOptions = computed(() => {
 const filterVROptions = computed(() => {
   const s = new Set<string>()
   routingInstancesDict.value.forEach((vr) => vr.name && s.add(vr.name))
-  peers.value.forEach((p) => p.routing_instance && s.add(p.routing_instance))
+  peers.value.forEach((p) => p.routing_instance && s.add(vrNameSafe(p.routing_instance)))
   return [
     { value: '__ALL__', label: 'All Routing-Instances' },
     { value: '', label: 'Main Table (inet.0)' },
     ...Array.from(s).map((vr) => ({ value: vr, label: vr })),
   ]
 })
+
+function vrNameSafe(v: string): string {
+  return v || ''
+}
 
 const filteredPeers = computed(() => {
   const kw = searchKeyword.value.trim().toLowerCase()
@@ -265,7 +397,7 @@ const filteredPeers = computed(() => {
     if (filterSyncMode.value && p.sync_mode !== filterSyncMode.value) return false
     if (filterSyncStatus.value && p.sync_status !== filterSyncStatus.value) return false
     if (kw) {
-      const hay = `${p.customer_code} ${p.customer_name} AS${p.customer_asn} ${p.router_name || ''} ${p.neighbor_ip} ${p.local_ip_cidr || ''} ${p.prefix_list_name} ${p.bgp_group_name}`.toLowerCase()
+      const hay = `${p.customer_code} ${p.customer_name} AS${p.customer_asn} ${p.irr_policy_code || ''} ${p.router_name || ''} ${p.neighbor_ip} ${p.local_ip_cidr || ''} ${p.prefix_list_name} ${p.bgp_group_name}`.toLowerCase()
       if (!hay.includes(kw)) return false
     }
     return true
@@ -311,12 +443,13 @@ const filteredPeerLogs = computed(() => {
 const pagedPeerLogs = computed(() => slicePage(filteredPeerLogs.value, peerLogPage.value, peerLogPageSize.value))
 
 async function loadAll() {
-  const [p, r, ls, vr, cust, comm, prof] = await Promise.all([
+  const [p, r, ls, vr, cust, pols, comm, prof] = await Promise.all([
     apiRequest<any[]>('/peers'),
     apiRequest<any[]>('/routers'),
     apiRequest<any[]>('/logical-systems'),
     apiRequest<any[]>('/routing-instances'),
     apiRequest<any[]>('/customers'),
+    apiRequest<any[]>('/irr-policies'),
     apiRequest<any[]>('/communities'),
     apiRequest<any[]>('/product-profiles'),
   ])
@@ -325,6 +458,7 @@ async function loadAll() {
   logicalSystemsDict.value = ls || []
   routingInstancesDict.value = vr || []
   customers.value = cust || []
+  irrPolicies.value = pols || []
   communities.value = comm || []
   profiles.value = prof || []
 
@@ -383,9 +517,15 @@ function openNewPeerWizard() {
   wizardCommCategory.value = ''
   const defaultCustId =
     filterCustomerId.value > 0 ? filterCustomerId.value : customers.value[0]?.id || 0
+  const cust = customers.value.find((c) => c.id === defaultCustId)
+  const defaultASN = getCustomerASNs(cust)[0]?.asn || cust?.asn || 0
+  const bestPol = resolveBestPolicyForASN(defaultCustId, defaultASN)
 
   form.value = {
     customer_id: defaultCustId,
+    peer_asn: defaultASN,
+    irr_policy_id: bestPol?.id || 0,
+    shared_prefix_list: Boolean(bestPol?.shared_prefix_list),
     router_ids: [],
     product_profile_id: null,
     logical_system: '',
@@ -427,8 +567,12 @@ function openEditPeer(p: any) {
   wizardCommSearch.value = ''
   wizardCommCategory.value = ''
   const savedComms = parseJSONArr(p.selected_communities_json)
+  const peerPol = irrPolicies.value.find((x) => x.id === p.irr_policy_id) || resolveBestPolicyForASN(p.customer_id, p.peer_asn || p.customer_asn)
   form.value = {
     customer_id: p.customer_id,
+    peer_asn: p.peer_asn || p.customer_asn || 0,
+    irr_policy_id: p.irr_policy_id || peerPol?.id || 0,
+    shared_prefix_list: Boolean(peerPol?.shared_prefix_list),
     router_ids: p.router_id ? [p.router_id] : [],
     product_profile_id: p.product_profile_id,
     logical_system: p.logical_system,
@@ -606,7 +750,7 @@ onMounted(loadAll)
       <div>
         <h2 class="page-title">BGP Peer Templates &amp; Configuration Vault</h2>
         <p class="page-subtitle">
-          Select an onboarded customer via searchable dropdown to render, copy, and archive hardened Junos BGP Peer <code>set</code> templates — BGP Peer configurations are displayed on the Web UI only and never pushed directly to routers
+          Select customer, specific Peer ASN, and shared or ASN-dedicated IRR Policy to render hardened Junos BGP Peer <code>set</code> templates — BGP Peer configurations are displayed on the Web UI only and never pushed directly to routers
         </p>
       </div>
       <button v-if="canWrite" class="btn btn-primary" @click="openNewPeerWizard">
@@ -674,7 +818,7 @@ onMounted(loadAll)
         <input
           v-model="searchKeyword"
           class="input input-sm"
-          placeholder="Search IP, PL, BGP group..."
+          placeholder="Search IP, ASN, PL, policy..."
         />
       </div>
 
@@ -690,7 +834,7 @@ onMounted(loadAll)
         <table class="data-table">
           <thead>
             <tr>
-              <th>Customer</th>
+              <th>Customer &amp; ASN</th>
               <th>Target Router</th>
               <th>LSYS / VR</th>
               <th>Neighbor IP</th>
@@ -709,7 +853,16 @@ onMounted(loadAll)
             <tr v-for="p in pagedPeers" :key="p.id">
               <td>
                 <strong class="mono">{{ p.customer_code }}</strong>
-                <div class="mono" style="font-size: 11.5px; color: var(--text-muted)">AS{{ p.customer_asn }}</div>
+                <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 2px">
+                  <span class="mono" style="font-size: 11.5px; color: var(--text-muted)">AS{{ p.customer_asn }}</span>
+                  <span
+                    v-if="p.irr_policy_code && p.irr_policy_code !== 'DEFAULT'"
+                    class="badge badge-info mono"
+                    :title="`IRR Target: ${p.irr_query_target || ''}`"
+                  >
+                    {{ p.irr_policy_code }}
+                  </span>
+                </div>
               </td>
               <td class="mono">
                 <template v-if="p.router_id">
@@ -788,7 +941,7 @@ onMounted(loadAll)
                 {{ editingPeerId ? 'Edit BGP Peer Template & Re-Render' : 'BGP Peer Turn-Up Template Wizard' }}
               </h3>
               <p class="modal-subtitle">
-                Assemble Junos BGP Peer <code>set</code> configuration from Customer, Router, LSYS/VR, and Community dictionaries
+                Assemble Junos BGP Peer <code>set</code> configuration with per-session Customer ASN and shared or ASN-dedicated IRR Policy
               </p>
             </div>
           </div>
@@ -816,29 +969,63 @@ onMounted(loadAll)
         </div>
 
         <div class="modal-body">
-          <!-- STEP 1: SEARCHABLE CUSTOMER DROPDOWN & ROUTER SELECTION -->
+          <!-- STEP 1: CUSTOMER, PEER ASN, IRR POLICY & ROUTER SELECTION -->
           <template v-if="wizardStep === 1">
             <div class="form-section">
               <div class="form-section-head">
-                <span class="form-section-title">1. Select Downstream Customer</span>
-                <button
-                  type="button"
-                  class="label-link"
-                  @click="showWizard = false; router.push('/customers')"
-                >
-                  + Manage Customers
-                </button>
+                <span class="form-section-title">1. Select Customer, Peer ASN &amp; IRR Policy</span>
+                <div style="display: flex; gap: 12px">
+                  <button
+                    type="button"
+                    class="label-link"
+                    @click="showWizard = false; router.push('/customers')"
+                  >
+                    + Manage Customers &amp; ASNs
+                  </button>
+                  <button
+                    type="button"
+                    class="label-link"
+                    @click="showWizard = false; router.push({ path: '/irr', query: form.customer_id ? { customer_id: form.customer_id } : {} })"
+                  >
+                    + Manage IRR Policies
+                  </button>
+                </div>
               </div>
+
               <div class="form-field">
                 <label><span>Customer <span class="req">*</span></span></label>
                 <SearchableSelect
                   v-model="form.customer_id"
                   :options="customerWizardOptions"
                   search-placeholder="Type customer code, name, ASN, or AS-SET..."
+                  @change="onWizardCustomerChange"
                 />
-                <span class="field-hint">
-                  Customer ASN and IRR <code>AS-SET</code> policy are inherited automatically from the selected customer.
-                </span>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label><span>Customer Peer ASN <span class="req">*</span></span></label>
+                  <select v-model.number="form.peer_asn" class="select mono" @change="onWizardPeerASNChange">
+                    <option v-for="opt in wizardCustomerASNOptions" :key="opt.asn" :value="opt.asn">
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                  <span class="field-hint">
+                    Sets <code>peer-as</code>, BGP group, and inbound/outbound policy names for this BGP session.
+                  </span>
+                </div>
+
+                <div class="form-field">
+                  <label><span>Bound IRR Policy (`AS-SET`) <span class="req">*</span></span></label>
+                  <select v-model.number="form.irr_policy_id" class="select mono" @change="onWizardPolicyChange">
+                    <option v-for="pol in wizardCustomerPolicies" :key="pol.id" :value="pol.id">
+                      {{ formatPolicyOptionLabel(pol) }}
+                    </option>
+                  </select>
+                  <span class="field-hint">
+                    Multiple ASNs under this customer can share one IRR policy or select separate ASN-dedicated policies.
+                  </span>
+                </div>
               </div>
             </div>
 
@@ -1100,6 +1287,16 @@ onMounted(loadAll)
                 </div>
               </div>
 
+              <label class="choice-card" style="margin-bottom: 10px" :class="{ 'is-checked': form.shared_prefix_list }">
+                <input v-model="form.shared_prefix_list" type="checkbox" />
+                <span class="choice-card-body">
+                  <span class="choice-card-title">Share Policy Prefix-List Across Customer ASNs on Same Router</span>
+                  <span class="choice-card-sub">
+                    When enabled, generates <code>PL-C-&lt;SCOPE&gt;-&lt;CUST&gt;-&lt;POLICY&gt;</code> instead of per-ASN <code>PL-C-...-AS{{ form.peer_asn }}</code> so multiple ASNs sharing this policy do not duplicate prefix-lists on the router.
+                  </span>
+                </span>
+              </label>
+
               <div v-if="form.dual_stack" class="form-row-3">
                 <div class="form-field">
                   <label><span>IPv6 Prefix-Limit Max</span></label>
@@ -1222,6 +1419,11 @@ onMounted(loadAll)
 
             <div class="filter-bar" style="justify-content: space-between; padding: 10px 14px">
               <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+                <span class="badge badge-neutral mono">Peer AS{{ previewData?.peer_asn || form.peer_asn }}</span>
+                <span v-if="previewData?.irr_policy_code" class="badge badge-info mono">
+                  Policy: {{ previewData.irr_policy_code }}
+                </span>
+                <span v-if="previewData?.shared_prefix_list" class="badge badge-success">Shared PL</span>
                 <span class="badge badge-info mono">
                   {{ form.dual_stack ? 'IPv4 IRR Prefixes' : 'IRR Prefixes' }}: {{ previewData?.irr_prefix_count ?? 0 }}
                 </span>
@@ -1309,7 +1511,7 @@ onMounted(loadAll)
             <div>
               <h3 class="modal-title">{{ activePeer.customer_code }} — {{ activePeer.bgp_group_name }}</h3>
               <p class="modal-subtitle mono">
-                {{ activePeer.router_name || 'Template Only' }} ({{ activePeer.logical_system || 'Global' }})
+                {{ activePeer.router_name || 'Template Only' }} ({{ activePeer.logical_system || 'Global' }}) &middot; AS{{ activePeer.customer_asn }} &middot; Policy: {{ activePeer.irr_policy_code || 'DEFAULT' }}
               </p>
             </div>
           </div>

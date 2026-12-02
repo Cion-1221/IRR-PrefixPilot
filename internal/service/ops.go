@@ -158,10 +158,14 @@ func mergeStringJSON(existingJSON string, incoming []string) []string {
 	return out
 }
 
-// RefreshCustomerIRR triggers an immediate concurrent bgpq4 lookup for both IPv4 (-4) and IPv6 (-6),
-// supporting customers whose single unified AS-SET contains both route and route6 objects.
-func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]irr.FetchOutcome, error) {
-	cust, err := s.repo.GetCustomer(ctx, customerID)
+// RefreshIRRPolicy triggers an immediate concurrent bgpq4 lookup (-4 and -6) for a single IRRPolicy,
+// persisting policy-scoped snapshots/revisions and updating sync_status for bound BGP Peers.
+func (s *Service) RefreshIRRPolicy(ctx context.Context, policyID uint64) ([]irr.FetchOutcome, error) {
+	pol, err := s.repo.GetIRRPolicy(ctx, policyID)
+	if err != nil {
+		return nil, err
+	}
+	cust, err := s.repo.GetCustomer(ctx, pol.CustomerID)
 	if err != nil {
 		return nil, err
 	}
@@ -172,19 +176,22 @@ func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]
 		DefaultMaxMaskV4:   parsePositiveInt(settings["irr_max_mask_v4"], 24),
 		DefaultMaxMaskV6:   parsePositiveInt(settings["irr_max_mask_v6"], 48),
 		Concurrency:        2,
-		PrivateConcurrency: 2,
+		PrivateConcurrency: 4,
 		TimeoutSec:         parsePositiveInt(settings["irr_cmd_timeout_sec"], 60),
 		MaxRetries:         1,
 	}
 
+	effCust := pol.ToCustomerConfig(*cust)
 	var jobs []irr.JobSpec
 	for _, af := range []int{4, 6} {
 		prevCount := 0
-		if snap, _ := s.repo.GetIRRSnapshot(ctx, cust.ID, af); snap != nil {
+		if snap, _ := s.repo.GetPolicyIRRSnapshot(ctx, cust.ID, pol.ID, af); snap != nil {
 			prevCount = snap.PrefixCount
 		}
 		jobs = append(jobs, irr.JobSpec{
-			Customer:        *cust,
+			Customer:        effCust,
+			PolicyID:        pol.ID,
+			PolicyCode:      pol.PolicyCode,
 			AddressFamily:   af,
 			PrevPrefixCount: prevCount,
 		})
@@ -194,14 +201,87 @@ func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]
 	var saveErrors []string
 	for _, oc := range results {
 		if oc.BlockedOverwrite {
-			if bErr := s.repo.SaveBlockedIRRSnapshot(ctx, cust.ID, oc.AddressFamily, oc.QueryTarget, oc.Status, oc.ErrorMessage); bErr != nil {
+			if bErr := s.repo.SaveBlockedPolicyIRRSnapshot(ctx, cust.ID, pol.ID, oc.AddressFamily, oc.QueryTarget, oc.Status, oc.ErrorMessage); bErr != nil {
 				saveErrors = append(saveErrors, fmt.Sprintf("IPv%d: %v", oc.AddressFamily, bErr))
 			}
 		} else {
-			if _, _, _, sErr := s.repo.SaveValidIRRSnapshot(
-				ctx, cust.ID, oc.AddressFamily, oc.QueryTarget, oc.PrefixCount, oc.CanonicalText, oc.SHA256, oc.Status, oc.ErrorMessage, keep,
+			if _, _, _, sErr := s.repo.SaveValidPolicyIRRSnapshot(
+				ctx, cust.ID, pol.ID, oc.AddressFamily, oc.QueryTarget, oc.PrefixCount, oc.CanonicalText, oc.SHA256, oc.Status, oc.ErrorMessage, keep,
 			); sErr != nil {
 				saveErrors = append(saveErrors, fmt.Sprintf("IPv%d: %v", oc.AddressFamily, sErr))
+			}
+		}
+	}
+	if len(saveErrors) > 0 {
+		return results, fmt.Errorf("persist IRR policy snapshot failed: %s", strings.Join(saveErrors, "; "))
+	}
+
+	peers, _ := s.repo.ListPeers(ctx, repository.PeerFilter{CustomerID: cust.ID, IRRPolicyID: pol.ID})
+	for i := range peers {
+		s.recomputeSinglePeerStatus(ctx, &peers[i])
+	}
+	return results, nil
+}
+
+// RefreshCustomerIRR triggers an immediate concurrent bgpq4 lookup for both IPv4 (-4) and IPv6 (-6)
+// across all enabled IRR Policies belonging to a Customer (deduplicating shared AS-SET queries).
+func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]irr.FetchOutcome, error) {
+	cust, err := s.repo.GetCustomer(ctx, customerID)
+	if err != nil {
+		return nil, err
+	}
+	policies, _ := s.repo.ListIRRPolicies(ctx, cust.ID)
+	if len(policies) == 0 {
+		if defPol, dErr := s.repo.GetDefaultIRRPolicyForCustomer(ctx, cust.ID); dErr == nil && defPol != nil {
+			policies = []model.IRRPolicy{*defPol}
+		}
+	}
+
+	settings, _ := s.repo.GetSettingsMap(ctx)
+	keep := parsePositiveInt(settings["irr_keep_revisions"], 30)
+	opts := irr.Options{
+		DefaultServer:      settings["irr_server_host"],
+		DefaultMaxMaskV4:   parsePositiveInt(settings["irr_max_mask_v4"], 24),
+		DefaultMaxMaskV6:   parsePositiveInt(settings["irr_max_mask_v6"], 48),
+		Concurrency:        4,
+		PrivateConcurrency: 8,
+		TimeoutSec:         parsePositiveInt(settings["irr_cmd_timeout_sec"], 60),
+		MaxRetries:         1,
+	}
+
+	var jobs []irr.JobSpec
+	for _, pol := range policies {
+		if !pol.Enabled && len(policies) > 1 {
+			continue
+		}
+		effCust := pol.ToCustomerConfig(*cust)
+		for _, af := range []int{4, 6} {
+			prevCount := 0
+			if snap, _ := s.repo.GetPolicyIRRSnapshot(ctx, cust.ID, pol.ID, af); snap != nil {
+				prevCount = snap.PrefixCount
+			}
+			jobs = append(jobs, irr.JobSpec{
+				Customer:        effCust,
+				PolicyID:        pol.ID,
+				PolicyCode:      pol.PolicyCode,
+				AddressFamily:   af,
+				PrevPrefixCount: prevCount,
+			})
+		}
+	}
+
+	results := s.irrEngine.FetchBatch(ctx, jobs, opts)
+	var saveErrors []string
+	for _, oc := range results {
+		if oc.BlockedOverwrite {
+			if bErr := s.repo.SaveBlockedPolicyIRRSnapshot(ctx, cust.ID, oc.PolicyID, oc.AddressFamily, oc.QueryTarget, oc.Status, oc.ErrorMessage); bErr != nil {
+				saveErrors = append(saveErrors, fmt.Sprintf("%s IPv%d: %v", oc.PolicyCode, oc.AddressFamily, bErr))
+			}
+		} else {
+			if _, _, _, sErr := s.repo.SaveValidPolicyIRRSnapshot(
+				ctx, cust.ID, oc.PolicyID, oc.AddressFamily, oc.QueryTarget, oc.PrefixCount, oc.CanonicalText, oc.SHA256, oc.Status, oc.ErrorMessage, keep,
+			); sErr != nil {
+				saveErrors = append(saveErrors, fmt.Sprintf("%s IPv%d: %v", oc.PolicyCode, oc.AddressFamily, sErr))
 			}
 		}
 	}
@@ -219,6 +299,10 @@ func (s *Service) RefreshCustomerIRR(ctx context.Context, customerID uint64) ([]
 // PeerSpecRequest represents the payload for previewing, creating (including multi-router & dual-stack batch), or updating a BGP Peer.
 type PeerSpecRequest struct {
 	CustomerID        uint64   `json:"customer_id"`
+	PeerASN           uint32   `json:"peer_asn"`           // Specific customer ASN for this session (0 = customer primary ASN)
+	PeerASNV6         uint32   `json:"peer_asn_v6"`        // Optional dedicated IPv6 ASN override for Dual-Stack provisioning
+	IRRPolicyID       uint64   `json:"irr_policy_id"`      // Bound IRRPolicy ID (0 = auto-match by PeerASN or customer default)
+	SharedPrefixList  *bool    `json:"shared_prefix_list"` // Optional override for IRRPolicy.SharedPrefixList
 	RouterID          uint64   `json:"router_id"`
 	RouterIDs         []uint64 `json:"router_ids"` // Supports multi-router dual-homing batch provisioning
 	ProductProfileID  *uint64  `json:"product_profile_id"`
@@ -253,6 +337,11 @@ type PeerSpecRequest struct {
 
 // PeerPreviewResponse returns rendered Junos turn-up config, naming suggestions, and prefix recommendations.
 type PeerPreviewResponse struct {
+	PeerASN                  uint32                        `json:"peer_asn"`
+	PeerASNV6                uint32                        `json:"peer_asn_v6,omitempty"`
+	IRRPolicyID              uint64                        `json:"irr_policy_id"`
+	IRRPolicyCode            string                        `json:"irr_policy_code"`
+	SharedPrefixList         bool                          `json:"shared_prefix_list"`
 	Naming                   template.NamingSuggestions    `json:"naming"`
 	NamingV6                 *template.NamingSuggestions   `json:"naming_v6,omitempty"`
 	RecommendedPrefixLimit   int                           `json:"recommended_prefix_limit"`
@@ -263,12 +352,51 @@ type PeerPreviewResponse struct {
 	SelectedCommunities      []model.SelectedCommunityItem `json:"selected_communities"`
 }
 
+func (s *Service) resolvePeerASNAndPolicy(ctx context.Context, cust *model.Customer, req PeerSpecRequest, af int) (uint32, *model.IRRPolicy, bool, error) {
+	var peerASN uint32
+	if req.PeerASN > 0 {
+		if !cust.HasASN(req.PeerASN) {
+			return 0, nil, false, fmt.Errorf("peer_asn %d is not registered under customer %s", req.PeerASN, cust.CustomerCode)
+		}
+		peerASN = cust.EffectiveASNForBase(req.PeerASN, af)
+	} else {
+		peerASN = cust.EffectiveASN(af)
+	}
+
+	var pol *model.IRRPolicy
+	var err error
+	if req.IRRPolicyID > 0 {
+		pol, err = s.repo.ResolveIRRPolicyForPeer(ctx, cust.ID, req.IRRPolicyID, peerASN)
+	} else {
+		// Try matching policy bound to peerASN first, then base req.PeerASN (e.g. when af=6 uses paired ASNV6).
+		pol, err = s.repo.ResolveIRRPolicyForPeer(ctx, cust.ID, 0, peerASN)
+		if err == nil && pol != nil && len(pol.BoundASNList()) == 0 && req.PeerASN > 0 && req.PeerASN != peerASN {
+			if altPol, altErr := s.repo.ResolveIRRPolicyForPeer(ctx, cust.ID, 0, req.PeerASN); altErr == nil && altPol != nil && len(altPol.BoundASNList()) > 0 {
+				pol = altPol
+			}
+		}
+	}
+	if err != nil {
+		return 0, nil, false, err
+	}
+
+	sharedPL := pol.SharedPrefixList
+	if req.SharedPrefixList != nil {
+		sharedPL = *req.SharedPrefixList
+	}
+	return peerASN, pol, sharedPL, nil
+}
+
 // BuildPeerConfig renders a standardized Junos BGP Peer configuration (single-stack or combined dual-stack)
-// from Web selections and live/cached IRR prefixes.
+// from Web selections and live/cached IRR policy prefixes.
 func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, routerName string, existingMD5Plain string) (*PeerPreviewResponse, error) {
 	if req.DualStack {
 		if req.RefreshIRRFirst {
-			_, _ = s.RefreshCustomerIRR(ctx, req.CustomerID)
+			if req.IRRPolicyID > 0 {
+				_, _ = s.RefreshIRRPolicy(ctx, req.IRRPolicyID)
+			} else {
+				_, _ = s.RefreshCustomerIRR(ctx, req.CustomerID)
+			}
 		}
 		v4Req := req
 		v4Req.DualStack = false
@@ -283,6 +411,9 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 		v6Req.DualStack = false
 		v6Req.AddressFamily = 6
 		v6Req.RefreshIRRFirst = false
+		if req.PeerASNV6 > 0 {
+			v6Req.PeerASN = req.PeerASNV6
+		}
 		v6Req.NeighborIP = req.NeighborIPV6
 		v6Req.LocalIPCIDR = req.LocalIPCIDRV6
 		v6Req.BGPPrefixLimit = req.BGPPrefixLimitV6
@@ -300,6 +431,11 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 			v4Preview.RenderedConfigText, v6Preview.RenderedConfigText,
 		)
 		return &PeerPreviewResponse{
+			PeerASN:                  v4Preview.PeerASN,
+			PeerASNV6:                v6Preview.PeerASN,
+			IRRPolicyID:              v4Preview.IRRPolicyID,
+			IRRPolicyCode:            v4Preview.IRRPolicyCode,
+			SharedPrefixList:         v4Preview.SharedPrefixList,
 			Naming:                   v4Preview.Naming,
 			NamingV6:                 &v6Preview.Naming,
 			RecommendedPrefixLimit:   v4Preview.RecommendedPrefixLimit,
@@ -320,9 +456,16 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 		af = 4
 	}
 
-	if req.RefreshIRRFirst {
-		_, _ = s.RefreshCustomerIRR(ctx, cust.ID)
+	peerASN, pol, sharedPL, err := s.resolvePeerASNAndPolicy(ctx, cust, req, af)
+	if err != nil {
+		return nil, err
 	}
+
+	if req.RefreshIRRFirst {
+		_, _ = s.RefreshIRRPolicy(ctx, pol.ID)
+	}
+
+	effCust := pol.ToCustomerConfig(*cust)
 
 	var prof *model.ProductProfile
 	if req.ProductProfileID != nil && *req.ProductProfileID > 0 {
@@ -330,7 +473,7 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 	}
 
 	settings, _ := s.repo.GetSettingsMap(ctx)
-	effectiveIRRMask := irr.ResolveMaxMask(cust, af, irr.Options{
+	effectiveIRRMask := irr.ResolveMaxMask(&effCust, af, irr.Options{
 		DefaultMaxMaskV4: parsePositiveInt(settings["irr_max_mask_v4"], 24),
 		DefaultMaxMaskV6: parsePositiveInt(settings["irr_max_mask_v6"], 48),
 	})
@@ -360,13 +503,13 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 		}
 		if af == 4 {
 			minLen, maxLen, exportMaxLen = prof.AllowLenV4Min, prof.AllowLenV4Max, prof.AllowLenV4Max
-			if cust.MaxMaskV4 > 0 && cust.MaxMaskV4 > maxLen {
-				maxLen = cust.MaxMaskV4
+			if effCust.MaxMaskV4 > 0 && effCust.MaxMaskV4 > maxLen {
+				maxLen = effCust.MaxMaskV4
 			}
 		} else {
 			minLen, maxLen, exportMaxLen = prof.AllowLenV6Min, prof.AllowLenV6Max, prof.AllowLenV6Max
-			if cust.MaxMaskV6 > 0 && cust.MaxMaskV6 > maxLen {
-				maxLen = cust.MaxMaskV6
+			if effCust.MaxMaskV6 > 0 && effCust.MaxMaskV6 > maxLen {
+				maxLen = effCust.MaxMaskV6
 			}
 		}
 	}
@@ -387,11 +530,11 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 	}
 
 	var prefixes []string
-	if snap, _ := s.repo.GetIRRSnapshot(ctx, cust.ID, af); snap != nil && snap.PrefixCount > 0 {
+	if snap, _ := s.repo.GetPolicyIRRSnapshot(ctx, cust.ID, pol.ID, af); snap != nil && snap.PrefixCount > 0 {
 		prefixes = iputil.SplitCanonicalLines(string(snap.CanonicalPrefixesText))
 	}
 
-	naming := template.SuggestNames(cust.CustomerCode, cust.EffectiveASN(af), ls, vr, af)
+	naming := template.SuggestNamesWithPolicy(cust.CustomerCode, peerASN, pol.PolicyCode, sharedPL, ls, vr, af)
 	recLimit := template.RecommendedPrefixLimit(len(prefixes))
 	limit := req.BGPPrefixLimit
 	if limit <= 0 {
@@ -404,7 +547,10 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 	}
 
 	rendered := template.RenderJunosPeerConfig(template.RenderInput{
-		Customer:            *cust,
+		Customer:            effCust,
+		PeerASN:             peerASN,
+		IRRPolicyCode:       pol.PolicyCode,
+		SharedPrefixList:    sharedPL,
 		RouterName:          routerName,
 		LogicalSystem:       ls,
 		RoutingInstance:     vr,
@@ -433,6 +579,10 @@ func (s *Service) BuildPeerConfig(ctx context.Context, req PeerSpecRequest, rout
 	})
 
 	return &PeerPreviewResponse{
+		PeerASN:                peerASN,
+		IRRPolicyID:            pol.ID,
+		IRRPolicyCode:          pol.PolicyCode,
+		SharedPrefixList:       sharedPL,
 		Naming:                 naming,
 		RecommendedPrefixLimit: recLimit,
 		IRRPrefixCount:         len(prefixes),
@@ -460,7 +610,11 @@ func (s *Service) CreatePeers(ctx context.Context, req PeerSpecRequest) ([]model
 			return nil, errors.New("neighbor_ip_v6 (IPv6) is required for dual-stack provisioning")
 		}
 		if req.RefreshIRRFirst {
-			_, _ = s.RefreshCustomerIRR(ctx, req.CustomerID)
+			if req.IRRPolicyID > 0 {
+				_, _ = s.RefreshIRRPolicy(ctx, req.IRRPolicyID)
+			} else {
+				_, _ = s.RefreshCustomerIRR(ctx, req.CustomerID)
+			}
 			req.RefreshIRRFirst = false
 		}
 
@@ -476,6 +630,9 @@ func (s *Service) CreatePeers(ctx context.Context, req PeerSpecRequest) ([]model
 		v6Req := req
 		v6Req.DualStack = false
 		v6Req.AddressFamily = 6
+		if req.PeerASNV6 > 0 {
+			v6Req.PeerASN = req.PeerASNV6
+		}
 		v6Req.NeighborIP = req.NeighborIPV6
 		v6Req.LocalIPCIDR = req.LocalIPCIDRV6
 		v6Req.BGPPrefixLimit = req.BGPPrefixLimitV6
@@ -497,7 +654,11 @@ func (s *Service) CreatePeers(ctx context.Context, req PeerSpecRequest) ([]model
 	}
 
 	if req.RefreshIRRFirst {
-		_, _ = s.RefreshCustomerIRR(ctx, req.CustomerID)
+		if req.IRRPolicyID > 0 {
+			_, _ = s.RefreshIRRPolicy(ctx, req.IRRPolicyID)
+		} else {
+			_, _ = s.RefreshCustomerIRR(ctx, req.CustomerID)
+		}
 		req.RefreshIRRFirst = false
 	}
 
@@ -548,6 +709,8 @@ func (s *Service) CreatePeers(ctx context.Context, req PeerSpecRequest) ([]model
 
 		peer := model.Peer{
 			CustomerID:              req.CustomerID,
+			PeerASN:                 preview.PeerASN,
+			IRRPolicyID:             preview.IRRPolicyID,
 			RouterID:                rtrID,
 			ProductProfileID:        req.ProductProfileID,
 			LogicalSystem:           strings.TrimSpace(req.LogicalSystem),
@@ -599,6 +762,15 @@ func (s *Service) UpdatePeer(ctx context.Context, peerID uint64, req PeerSpecReq
 	if req.CustomerID == 0 {
 		req.CustomerID = existing.CustomerID
 	}
+	if req.AddressFamily != 4 && req.AddressFamily != 6 {
+		req.AddressFamily = existing.AddressFamily
+	}
+	if req.PeerASN == 0 {
+		req.PeerASN = existing.PeerASN
+	}
+	if req.IRRPolicyID == 0 {
+		req.IRRPolicyID = existing.IRRPolicyID
+	}
 	rtrName := "Junos-Template"
 	if req.RouterID > 0 {
 		rtr, err := s.repo.GetRouter(ctx, req.RouterID)
@@ -632,6 +804,9 @@ func (s *Service) UpdatePeer(ctx context.Context, peerID uint64, req PeerSpecReq
 		cfgText = req.CustomConfigText
 	}
 
+	existing.CustomerID = req.CustomerID
+	existing.PeerASN = preview.PeerASN
+	existing.IRRPolicyID = preview.IRRPolicyID
 	existing.RouterID = req.RouterID
 	existing.ProductProfileID = req.ProductProfileID
 	existing.LogicalSystem = strings.TrimSpace(req.LogicalSystem)
@@ -698,7 +873,7 @@ func (s *Service) GetPeerLiveDiff(ctx context.Context, peerID uint64) (*LiveDiff
 	if err != nil {
 		return nil, err
 	}
-	snap, _ := s.repo.GetIRRSnapshot(ctx, peer.CustomerID, peer.AddressFamily)
+	snap, _ := s.repo.GetPolicyIRRSnapshot(ctx, peer.CustomerID, peer.IRRPolicyID, peer.AddressFamily)
 	rtrState, _ := s.repo.GetRouterPLState(ctx, peer.RouterID, peer.LogicalSystem, peer.PrefixListName)
 
 	out := &LiveDiffPayload{Peer: *peer}
@@ -743,9 +918,9 @@ func (s *Service) PushPeerNow(ctx context.Context, peerID uint64, operator strin
 	if err != nil {
 		return nil, err
 	}
-	snap, err := s.repo.GetIRRSnapshot(ctx, peer.CustomerID, peer.AddressFamily)
+	snap, err := s.repo.GetPolicyIRRSnapshot(ctx, peer.CustomerID, peer.IRRPolicyID, peer.AddressFamily)
 	if err != nil || snap == nil || snap.PrefixCount == 0 {
-		return nil, errors.New("no valid non-empty bgpq4 IRR snapshot available for this customer")
+		return nil, errors.New("no valid non-empty bgpq4 IRR snapshot available for this customer policy")
 	}
 	return s.deploySinglePeerPrefixes(ctx, peer, string(snap.CanonicalPrefixesText), snap.ContentSHA256, model.ChangeSourceManualApprove, operator)
 }

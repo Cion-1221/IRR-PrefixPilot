@@ -99,9 +99,11 @@ type BatchStats struct {
 	UniqueQueries int
 }
 
-// FetchOutcome represents the evaluated result of a single customer + address family IRR lookup.
+// FetchOutcome represents the evaluated result of a single customer/policy + address family IRR lookup.
 type FetchOutcome struct {
 	CustomerID         uint64
+	PolicyID           uint64
+	PolicyCode         string
 	CustomerCode       string
 	AddressFamily      int
 	QueryTarget        string
@@ -523,9 +525,11 @@ func (e *Engine) FetchCustomer(
 	return evaluateJobOutcome(cust, af, prevPrefixCount, qKey, &raw)
 }
 
-// JobSpec describes one customer + address family lookup job for bounded batch execution.
+// JobSpec describes one customer/policy + address family lookup job for bounded batch execution.
 type JobSpec struct {
 	Customer        model.Customer
+	PolicyID        uint64
+	PolicyCode      string
 	AddressFamily   int
 	PrevPrefixCount int
 }
@@ -589,6 +593,8 @@ func (e *Engine) FetchStream(
 	for i, job := range jobs {
 		qKey, invalidOut := buildJobQueryKey(&job.Customer, job.AddressFamily, opts)
 		if invalidOut != nil {
+			invalidOut.PolicyID = job.PolicyID
+			invalidOut.PolicyCode = job.PolicyCode
 			emit(i, *invalidOut)
 			continue
 		}
@@ -651,6 +657,8 @@ func (e *Engine) FetchStream(
 					for _, ij := range grp.jobs {
 						emit(ij.index, FetchOutcome{
 							CustomerID:       ij.spec.Customer.ID,
+							PolicyID:         ij.spec.PolicyID,
+							PolicyCode:       ij.spec.PolicyCode,
 							CustomerCode:     ij.spec.Customer.CustomerCode,
 							AddressFamily:    ij.spec.AddressFamily,
 							QueryTarget:      grp.key.target,
@@ -671,6 +679,8 @@ func (e *Engine) FetchStream(
 					for _, ij := range grp.jobs {
 						emit(ij.index, FetchOutcome{
 							CustomerID:       ij.spec.Customer.ID,
+							PolicyID:         ij.spec.PolicyID,
+							PolicyCode:       ij.spec.PolicyCode,
 							CustomerCode:     ij.spec.Customer.CustomerCode,
 							AddressFamily:    ij.spec.AddressFamily,
 							QueryTarget:      grp.key.target,
@@ -689,6 +699,8 @@ func (e *Engine) FetchStream(
 
 				for _, ij := range grp.jobs {
 					oc := evaluateJobOutcome(&ij.spec.Customer, ij.spec.AddressFamily, ij.spec.PrevPrefixCount, grp.key, &raw)
+					oc.PolicyID = ij.spec.PolicyID
+					oc.PolicyCode = ij.spec.PolicyCode
 					emit(ij.index, oc)
 				}
 			}

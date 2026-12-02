@@ -4,7 +4,9 @@ package model
 
 import (
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -200,21 +202,29 @@ type ProductProfile struct {
 
 func (ProductProfile) TableName() string { return "product_profiles" }
 
-// Customer defines downstream BGP customer identity and IRR query policies.
+// CustomerASNItem represents one ASN entry (single Dual-Stack ASN or IPv4+IPv6 pair) bound to a Customer.
+type CustomerASNItem struct {
+	ASN   uint32 `json:"asn"`              // Primary / IPv4 ASN (covers IPv4+IPv6 when ASNV6 == 0)
+	ASNV6 uint32 `json:"asn_v6,omitempty"` // Optional dedicated IPv6 ASN (0 = same as ASN)
+	Label string `json:"label,omitempty"`  // Optional operational note, e.g. "APAC Transit"
+}
+
+// Customer defines downstream BGP customer identity, multiple bound ASNs, and default IRR query attributes.
 type Customer struct {
 	ID                  uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
 	CustomerCode        string    `gorm:"size:64;uniqueIndex;not null" json:"customer_code"`
 	CustomerName        string    `gorm:"size:128;not null" json:"customer_name"`
-	ASN                 uint32    `gorm:"index;not null" json:"asn"`                      // Primary / IPv4 ASN (covers IPv4+IPv6 if ASNV6 == 0)
-	ASNV6               uint32    `gorm:"column:asn_v6;not null;default:0" json:"asn_v6"` // Optional dedicated IPv6 ASN (0 = same as ASN)
-	AsSetV4             string    `gorm:"size:128;not null;default:''" json:"as_set_v4"`
+	ASN                 uint32    `gorm:"index;not null" json:"asn"`                      // Primary / default IPv4 ASN
+	ASNV6               uint32    `gorm:"column:asn_v6;not null;default:0" json:"asn_v6"` // Optional dedicated IPv6 ASN for primary ASN
+	ASNsJSON            LongText  `gorm:"column:asns_json;not null" json:"asns_json"`     // JSON []CustomerASNItem supporting 1-to-many ASNs per customer
+	AsSetV4             string    `gorm:"size:128;not null;default:''" json:"as_set_v4"`  // Mirrors default IRRPolicy for backward compatibility
 	AsSetV6             string    `gorm:"size:128;not null;default:''" json:"as_set_v6"`
-	IRRServer           string    `gorm:"column:irr_server;size:128;not null;default:''" json:"irr_server"` // Optional per-customer IRRd host[:port] (-h override)
+	IRRServer           string    `gorm:"column:irr_server;size:128;not null;default:''" json:"irr_server"`
 	AggregateEnabled    bool      `gorm:"not null;default:false" json:"aggregate_enabled"`
-	MaxMaskV4           int       `gorm:"column:max_mask_v4;not null;default:0" json:"max_mask_v4"` // 0 = inherit global irr_max_mask_v4 (default 24), 1-32
-	MaxMaskV6           int       `gorm:"column:max_mask_v6;not null;default:0" json:"max_mask_v6"` // 0 = inherit global irr_max_mask_v6 (default 48), 1-128
-	MaxPrefixesV4       int       `gorm:"not null;default:100000" json:"max_prefixes_v4"`           // 0 = unlimited; default 100000 supports 40K-50K+ AS-SETs
-	MaxPrefixesV6       int       `gorm:"not null;default:100000" json:"max_prefixes_v6"`           // 0 = unlimited; default 100000 supports 40K-50K+ AS-SETs
+	MaxMaskV4           int       `gorm:"column:max_mask_v4;not null;default:0" json:"max_mask_v4"`
+	MaxMaskV6           int       `gorm:"column:max_mask_v6;not null;default:0" json:"max_mask_v6"`
+	MaxPrefixesV4       int       `gorm:"not null;default:100000" json:"max_prefixes_v4"`
+	MaxPrefixesV6       int       `gorm:"not null;default:100000" json:"max_prefixes_v6"`
 	DropGuardPct        int       `gorm:"not null;default:80" json:"drop_guard_pct"`
 	ExtraPrefixesV4JSON LongText  `gorm:"column:extra_prefixes_v4_json;not null" json:"extra_prefixes_v4_json"`
 	ExtraPrefixesV6JSON LongText  `gorm:"column:extra_prefixes_v6_json;not null" json:"extra_prefixes_v6_json"`
@@ -222,6 +232,67 @@ type Customer struct {
 	Remark              string    `gorm:"size:512;not null;default:''" json:"remark"`
 	CreatedAt           time.Time `gorm:"not null" json:"created_at"`
 	UpdatedAt           time.Time `gorm:"not null" json:"updated_at"`
+
+	// Non-persisted decoded ASN list for API payloads
+	ASNs []CustomerASNItem `gorm:"-" json:"asns,omitempty"`
+}
+
+// ASNList decodes ASNsJSON or falls back to the primary (ASN, ASNV6) pair.
+func (c Customer) ASNList() []CustomerASNItem {
+	if len(c.ASNs) > 0 {
+		return c.ASNs
+	}
+	raw := strings.TrimSpace(string(c.ASNsJSON))
+	if raw != "" && raw != "[]" {
+		var list []CustomerASNItem
+		if err := json.Unmarshal([]byte(raw), &list); err == nil {
+			var valid []CustomerASNItem
+			for _, item := range list {
+				if item.ASN > 0 {
+					valid = append(valid, item)
+				}
+			}
+			if len(valid) > 0 {
+				return valid
+			}
+		}
+	}
+	if c.ASN > 0 {
+		return []CustomerASNItem{{ASN: c.ASN, ASNV6: c.ASNV6}}
+	}
+	return nil
+}
+
+// EffectiveASNForBase returns the dedicated IPv6 ASN paired with baseASN when af == 6 (if configured),
+// or baseASN itself when af == 4 or no dedicated IPv6 ASN is paired.
+func (c Customer) EffectiveASNForBase(baseASN uint32, af int) uint32 {
+	if baseASN == 0 {
+		return c.EffectiveASN(af)
+	}
+	if af == 6 {
+		for _, item := range c.ASNList() {
+			if item.ASN == baseASN && item.ASNV6 > 0 {
+				return item.ASNV6
+			}
+			if item.ASNV6 == baseASN {
+				return item.ASNV6
+			}
+		}
+	}
+	return baseASN
+}
+
+// HasASN checks whether asn matches any primary IPv4 ASN or dedicated IPv6 ASN registered on this customer.
+func (c Customer) HasASN(asn uint32) bool {
+	if asn == 0 {
+		return false
+	}
+	for _, item := range c.ASNList() {
+		if item.ASN == asn || (item.ASNV6 > 0 && item.ASNV6 == asn) {
+			return true
+		}
+	}
+	return c.ASN == asn || (c.ASNV6 > 0 && c.ASNV6 == asn)
 }
 
 // EffectiveASN returns ASNV6 when af == 6 and a dedicated IPv6 ASN is configured; otherwise returns ASN.
@@ -234,6 +305,98 @@ func (c Customer) EffectiveASN(af int) uint32 {
 
 func (Customer) TableName() string { return "customers" }
 
+// IRRPolicy defines a reusable (shared across multiple customer ASNs) or ASN-dedicated bgpq4 policy under a Customer.
+type IRRPolicy struct {
+	ID                  uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	CustomerID          uint64    `gorm:"index;not null;uniqueIndex:uk_irr_pol_cust_code,priority:1" json:"customer_id"`
+	PolicyCode          string    `gorm:"size:64;not null;uniqueIndex:uk_irr_pol_cust_code,priority:2" json:"policy_code"`
+	DisplayName         string    `gorm:"size:128;not null;default:''" json:"display_name"`
+	BoundASNsJSON       LongText  `gorm:"column:bound_asns_json;not null" json:"bound_asns_json"` // JSON []uint32; empty/"[]" = shared across all customer ASNs
+	OriginASN           uint32    `gorm:"not null;default:0" json:"origin_asn"`
+	OriginASNV6         uint32    `gorm:"not null;default:0" json:"origin_asn_v6"`
+	AsSetV4             string    `gorm:"size:128;not null;default:''" json:"as_set_v4"`
+	AsSetV6             string    `gorm:"size:128;not null;default:''" json:"as_set_v6"`
+	IRRServer           string    `gorm:"column:irr_server;size:128;not null;default:''" json:"irr_server"`
+	AggregateEnabled    bool      `gorm:"not null;default:true" json:"aggregate_enabled"`
+	MaxMaskV4           int       `gorm:"column:max_mask_v4;not null;default:0" json:"max_mask_v4"`
+	MaxMaskV6           int       `gorm:"column:max_mask_v6;not null;default:0" json:"max_mask_v6"`
+	MaxPrefixesV4       int       `gorm:"not null;default:100000" json:"max_prefixes_v4"`
+	MaxPrefixesV6       int       `gorm:"not null;default:100000" json:"max_prefixes_v6"`
+	DropGuardPct        int       `gorm:"not null;default:80" json:"drop_guard_pct"`
+	ExtraPrefixesV4JSON LongText  `gorm:"column:extra_prefixes_v4_json;not null" json:"extra_prefixes_v4_json"`
+	ExtraPrefixesV6JSON LongText  `gorm:"column:extra_prefixes_v6_json;not null" json:"extra_prefixes_v6_json"`
+	SharedPrefixList    bool      `gorm:"not null;default:false" json:"shared_prefix_list"` // Share PL-C-<SCOPE>-<CUST>-<POLICY> across multiple Peers/ASNs
+	IsDefault           bool      `gorm:"not null;default:false" json:"is_default"`
+	Enabled             bool      `gorm:"not null;default:true" json:"enabled"`
+	Remark              string    `gorm:"size:256;not null;default:''" json:"remark"`
+	CreatedAt           time.Time `gorm:"not null" json:"created_at"`
+	UpdatedAt           time.Time `gorm:"not null" json:"updated_at"`
+
+	// Non-persisted joined fields for API responses
+	CustomerCode string            `gorm:"-" json:"customer_code,omitempty"`
+	CustomerName string            `gorm:"-" json:"customer_name,omitempty"`
+	CustomerASNs []CustomerASNItem `gorm:"-" json:"customer_asns,omitempty"`
+	BoundASNs    []uint32          `gorm:"-" json:"bound_asns"`
+	Snapshots    []IRRSnapshot     `gorm:"-" json:"snapshots"`
+}
+
+func (IRRPolicy) TableName() string { return "irr_policies" }
+
+// BoundASNList decodes BoundASNsJSON (`[]uint32`). Empty slice means shared across all ASNs of the Customer.
+func (p IRRPolicy) BoundASNList() []uint32 {
+	if len(p.BoundASNs) > 0 {
+		return p.BoundASNs
+	}
+	raw := strings.TrimSpace(string(p.BoundASNsJSON))
+	if raw == "" || raw == "[]" {
+		return []uint32{}
+	}
+	var out []uint32
+	if err := json.Unmarshal([]byte(raw), &out); err == nil && out != nil {
+		return out
+	}
+	return []uint32{}
+}
+
+// ToCustomerConfig projects an IRRPolicy + parent Customer into an effective Customer struct for bgpq4 evaluation.
+func (p IRRPolicy) ToCustomerConfig(cust Customer) Customer {
+	eff := cust
+	bound := p.BoundASNList()
+	baseASN := p.OriginASN
+	if baseASN == 0 && len(bound) > 0 {
+		baseASN = bound[0]
+	}
+	if baseASN == 0 {
+		baseASN = cust.ASN
+	}
+	eff.ASN = baseASN
+
+	if p.OriginASNV6 > 0 {
+		eff.ASNV6 = p.OriginASNV6
+	} else {
+		eff.ASNV6 = 0
+		for _, item := range cust.ASNList() {
+			if item.ASN == baseASN && item.ASNV6 > 0 {
+				eff.ASNV6 = item.ASNV6
+				break
+			}
+		}
+	}
+
+	eff.AsSetV4 = p.AsSetV4
+	eff.AsSetV6 = p.AsSetV6
+	eff.IRRServer = p.IRRServer
+	eff.AggregateEnabled = p.AggregateEnabled
+	eff.MaxMaskV4 = p.MaxMaskV4
+	eff.MaxMaskV6 = p.MaxMaskV6
+	eff.MaxPrefixesV4 = p.MaxPrefixesV4
+	eff.MaxPrefixesV6 = p.MaxPrefixesV6
+	eff.DropGuardPct = p.DropGuardPct
+	eff.ExtraPrefixesV4JSON = p.ExtraPrefixesV4JSON
+	eff.ExtraPrefixesV6JSON = p.ExtraPrefixesV6JSON
+	return eff
+}
+
 // SelectedCommunityItem represents a snapshot of a selected BGP community stored on a Peer.
 type SelectedCommunityItem struct {
 	ID             uint64 `json:"id"`
@@ -243,11 +406,13 @@ type SelectedCommunityItem struct {
 	SortOrder      int    `json:"sort_order"`
 }
 
-// Peer represents a 1-to-many customer BGP session bound to a specific Router, LSYS, and VR,
+// Peer represents a 1-to-many customer BGP session bound to a specific Customer ASN, IRRPolicy, Router, LSYS, and VR,
 // along with its permanently archived Junos BGP turn-up configuration.
 type Peer struct {
 	ID                      uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
 	CustomerID              uint64    `gorm:"index;not null" json:"customer_id"`
+	PeerASN                 uint32    `gorm:"column:peer_asn;index;not null;default:0" json:"peer_asn"`
+	IRRPolicyID             uint64    `gorm:"column:irr_policy_id;index;not null;default:0" json:"irr_policy_id"`
 	RouterID                uint64    `gorm:"index:idx_peer_router_lsys_pl,priority:1;not null" json:"router_id"`
 	ProductProfileID        *uint64   `gorm:"index" json:"product_profile_id"`
 	LogicalSystem           string    `gorm:"size:128;not null;default:'';index:idx_peer_router_lsys_pl,priority:2" json:"logical_system"`
@@ -275,20 +440,23 @@ type Peer struct {
 	UpdatedAt               time.Time `gorm:"not null" json:"updated_at"`
 
 	// Joined display helpers (non-persisted)
-	CustomerCode string `gorm:"-" json:"customer_code,omitempty"`
-	CustomerName string `gorm:"-" json:"customer_name,omitempty"`
-	CustomerASN  uint32 `gorm:"-" json:"customer_asn,omitempty"`
-	RouterName   string `gorm:"-" json:"router_name,omitempty"`
-	SiteCode     string `gorm:"-" json:"site_code,omitempty"`
+	CustomerCode   string `gorm:"-" json:"customer_code,omitempty"`
+	CustomerName   string `gorm:"-" json:"customer_name,omitempty"`
+	CustomerASN    uint32 `gorm:"-" json:"customer_asn,omitempty"`
+	IRRPolicyCode  string `gorm:"-" json:"irr_policy_code,omitempty"`
+	IRRQueryTarget string `gorm:"-" json:"irr_query_target,omitempty"`
+	RouterName     string `gorm:"-" json:"router_name,omitempty"`
+	SiteCode       string `gorm:"-" json:"site_code,omitempty"`
 }
 
 func (Peer) TableName() string { return "peers" }
 
-// IRRSnapshot stores the latest bgpq4 prefix set per customer and address family.
+// IRRSnapshot stores the latest bgpq4 prefix set per IRRPolicy and address family.
 type IRRSnapshot struct {
 	ID                    uint64     `gorm:"primaryKey;autoIncrement" json:"id"`
-	CustomerID            uint64     `gorm:"uniqueIndex:uk_irr_snap_cust_af,priority:1;not null" json:"customer_id"`
-	AddressFamily         int        `gorm:"uniqueIndex:uk_irr_snap_cust_af,priority:2;not null" json:"address_family"`
+	CustomerID            uint64     `gorm:"uniqueIndex:uk_irr_snap_cust_pol_af,priority:1;index;not null" json:"customer_id"`
+	PolicyID              uint64     `gorm:"column:policy_id;uniqueIndex:uk_irr_snap_cust_pol_af,priority:2;index;not null;default:0" json:"policy_id"`
+	AddressFamily         int        `gorm:"uniqueIndex:uk_irr_snap_cust_pol_af,priority:3;not null" json:"address_family"`
 	QueryTarget           string     `gorm:"size:128;not null;default:''" json:"query_target"`
 	PrefixCount           int        `gorm:"not null;default:0" json:"prefix_count"`
 	CanonicalPrefixesText LongText   `gorm:"not null" json:"canonical_prefixes_text"`
@@ -303,12 +471,13 @@ type IRRSnapshot struct {
 
 func (IRRSnapshot) TableName() string { return "irr_snapshots" }
 
-// IRRRevision archives historical bgpq4 generation snapshots (retaining latest N revisions).
+// IRRRevision archives historical bgpq4 generation snapshots per IRRPolicy and address family.
 type IRRRevision struct {
 	ID                    uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
-	CustomerID            uint64    `gorm:"index:idx_irr_rev_cust_af_ver,priority:1;not null" json:"customer_id"`
-	AddressFamily         int       `gorm:"index:idx_irr_rev_cust_af_ver,priority:2;not null" json:"address_family"`
-	VersionNo             int       `gorm:"index:idx_irr_rev_cust_af_ver,priority:3;not null" json:"version_no"`
+	CustomerID            uint64    `gorm:"index:idx_irr_rev_cust_pol_af_ver,priority:1;not null" json:"customer_id"`
+	PolicyID              uint64    `gorm:"column:policy_id;index:idx_irr_rev_cust_pol_af_ver,priority:2;index;not null;default:0" json:"policy_id"`
+	AddressFamily         int       `gorm:"index:idx_irr_rev_cust_pol_af_ver,priority:3;not null" json:"address_family"`
+	VersionNo             int       `gorm:"index:idx_irr_rev_cust_pol_af_ver,priority:4;not null" json:"version_no"`
 	QueryTarget           string    `gorm:"size:128;not null;default:''" json:"query_target"`
 	PrefixCount           int       `gorm:"not null;default:0" json:"prefix_count"`
 	AddedCount            int       `gorm:"not null;default:0" json:"added_count"`

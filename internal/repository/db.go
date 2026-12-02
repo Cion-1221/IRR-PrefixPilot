@@ -3,6 +3,7 @@
 package repository
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -63,9 +64,15 @@ func OpenDatabase(cfg config.DatabaseConfig) (*gorm.DB, error) {
 	return db, nil
 }
 
-// AutoMigrateAll migrates all core entities across PostgreSQL, MySQL, MariaDB, and SQLite.
+// AutoMigrateAll migrates all core entities across PostgreSQL, MySQL, MariaDB, and SQLite,
+// and seamlessly upgrades legacy single-ASN customers/snapshots into the multi-ASN + IRRPolicy pool model.
 func AutoMigrateAll(db *gorm.DB) error {
-	return db.AutoMigrate(
+	// Drop legacy v1.0-v1.3 (customer_id, address_family) unique index so one Customer can own multiple IRRPolicies.
+	if db.Migrator().HasTable(&model.IRRSnapshot{}) && db.Migrator().HasIndex(&model.IRRSnapshot{}, "uk_irr_snap_cust_af") {
+		_ = db.Migrator().DropIndex(&model.IRRSnapshot{}, "uk_irr_snap_cust_af")
+	}
+
+	if err := db.AutoMigrate(
 		&model.SystemSetting{},
 		&model.Router{},
 		&model.LogicalSystem{},
@@ -73,6 +80,7 @@ func AutoMigrateAll(db *gorm.DB) error {
 		&model.BGPCommunity{},
 		&model.ProductProfile{},
 		&model.Customer{},
+		&model.IRRPolicy{},
 		&model.Peer{},
 		&model.IRRSnapshot{},
 		&model.IRRRevision{},
@@ -82,7 +90,116 @@ func AutoMigrateAll(db *gorm.DB) error {
 		&model.PipelineRun{},
 		&model.User{},
 		&model.AuditLog{},
-	)
+	); err != nil {
+		return err
+	}
+
+	return MigrateMultiASNAndPolicies(db)
+}
+
+// MigrateMultiASNAndPolicies idempotently backfills Customer.ASNsJSON, creates a default IRRPolicy
+// for any upgraded Customer without policies, and links legacy IRRSnapshot/IRRRevision/Peer rows.
+func MigrateMultiASNAndPolicies(db *gorm.DB) error {
+	var customers []model.Customer
+	if err := db.Find(&customers).Error; err != nil {
+		return err
+	}
+
+	for _, cust := range customers {
+		if strings.TrimSpace(string(cust.ASNsJSON)) == "" || strings.TrimSpace(string(cust.ASNsJSON)) == "[]" {
+			asnBytes, _ := json.Marshal([]model.CustomerASNItem{{ASN: cust.ASN, ASNV6: cust.ASNV6}})
+			_ = db.Model(&model.Customer{}).Where("id = ?", cust.ID).Update("asns_json", model.LongText(asnBytes)).Error
+		}
+
+		var policies []model.IRRPolicy
+		if err := db.Where("customer_id = ?", cust.ID).Order("id ASC").Find(&policies).Error; err != nil {
+			return err
+		}
+
+		var defPol model.IRRPolicy
+		if len(policies) == 0 {
+			extraV4 := cust.ExtraPrefixesV4JSON
+			if strings.TrimSpace(string(extraV4)) == "" {
+				extraV4 = "[]"
+			}
+			extraV6 := cust.ExtraPrefixesV6JSON
+			if strings.TrimSpace(string(extraV6)) == "" {
+				extraV6 = "[]"
+			}
+			maxV4 := cust.MaxPrefixesV4
+			if maxV4 < 0 {
+				maxV4 = 100000
+			}
+			maxV6 := cust.MaxPrefixesV6
+			if maxV6 < 0 {
+				maxV6 = 100000
+			}
+			dropPct := cust.DropGuardPct
+			if dropPct <= 0 {
+				dropPct = 80
+			}
+			defPol = model.IRRPolicy{
+				CustomerID:          cust.ID,
+				PolicyCode:          "DEFAULT",
+				DisplayName:         "Default Customer IRR Policy",
+				BoundASNsJSON:       "[]",
+				OriginASN:           cust.ASN,
+				OriginASNV6:         cust.ASNV6,
+				AsSetV4:             cust.AsSetV4,
+				AsSetV6:             cust.AsSetV6,
+				IRRServer:           cust.IRRServer,
+				AggregateEnabled:    cust.AggregateEnabled,
+				MaxMaskV4:           cust.MaxMaskV4,
+				MaxMaskV6:           cust.MaxMaskV6,
+				MaxPrefixesV4:       maxV4,
+				MaxPrefixesV6:       maxV6,
+				DropGuardPct:        dropPct,
+				ExtraPrefixesV4JSON: extraV4,
+				ExtraPrefixesV6JSON: extraV6,
+				SharedPrefixList:    false,
+				IsDefault:           true,
+				Enabled:             cust.Enabled,
+			}
+			if err := db.Create(&defPol).Error; err != nil {
+				return err
+			}
+		} else {
+			defPol = policies[0]
+			for _, p := range policies {
+				if p.IsDefault {
+					defPol = p
+					break
+				}
+			}
+		}
+
+		// Link any legacy snapshots & revisions (policy_id = 0) to defPol.ID
+		_ = db.Model(&model.IRRSnapshot{}).
+			Where("customer_id = ? AND policy_id = 0", cust.ID).
+			Update("policy_id", defPol.ID).Error
+		_ = db.Model(&model.IRRRevision{}).
+			Where("customer_id = ? AND policy_id = 0", cust.ID).
+			Update("policy_id", defPol.ID).Error
+
+		// Backfill legacy Peers missing peer_asn or irr_policy_id
+		var custPeers []model.Peer
+		if err := db.Where("customer_id = ? AND (peer_asn = 0 OR irr_policy_id = 0)", cust.ID).Find(&custPeers).Error; err == nil {
+			for _, peer := range custPeers {
+				updates := map[string]any{}
+				if peer.PeerASN == 0 {
+					updates["peer_asn"] = cust.EffectiveASN(peer.AddressFamily)
+				}
+				if peer.IRRPolicyID == 0 {
+					updates["irr_policy_id"] = defPol.ID
+				}
+				if len(updates) > 0 {
+					_ = db.Model(&model.Peer{}).Where("id = ?", peer.ID).Updates(updates).Error
+				}
+			}
+		}
+	}
+
+	return nil
 }
 
 // DefaultSettingsMap returns all canonical dynamic settings keys with default values and English descriptions.

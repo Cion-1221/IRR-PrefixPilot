@@ -4,7 +4,9 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -405,12 +407,48 @@ func (r *Repository) DeleteProductProfile(ctx context.Context, id uint64) error 
 	return r.db.WithContext(ctx).Delete(&model.ProductProfile{}, id).Error
 }
 
-// --- Customers ---
+// --- Customers & IRR Policy Pool ---
+
+func normalizeCustomerASNs(item *model.Customer) {
+	seen := make(map[uint32]bool)
+	var clean []model.CustomerASNItem
+
+	source := item.ASNs
+	if len(source) == 0 && strings.TrimSpace(string(item.ASNsJSON)) != "" && strings.TrimSpace(string(item.ASNsJSON)) != "[]" {
+		_ = json.Unmarshal([]byte(item.ASNsJSON), &source)
+	}
+	for _, entry := range source {
+		if entry.ASN == 0 || seen[entry.ASN] {
+			continue
+		}
+		seen[entry.ASN] = true
+		clean = append(clean, model.CustomerASNItem{
+			ASN:   entry.ASN,
+			ASNV6: entry.ASNV6,
+			Label: strings.TrimSpace(entry.Label),
+		})
+	}
+	if len(clean) == 0 && item.ASN > 0 {
+		clean = []model.CustomerASNItem{{ASN: item.ASN, ASNV6: item.ASNV6}}
+	}
+	if len(clean) > 0 {
+		item.ASN = clean[0].ASN
+		item.ASNV6 = clean[0].ASNV6
+	}
+	item.ASNs = clean
+	rawBytes, _ := json.Marshal(clean)
+	item.ASNsJSON = model.LongText(rawBytes)
+}
 
 func (r *Repository) ListCustomers(ctx context.Context) ([]model.Customer, error) {
 	var list []model.Customer
-	err := r.db.WithContext(ctx).Order("customer_code ASC").Find(&list).Error
-	return list, err
+	if err := r.db.WithContext(ctx).Order("customer_code ASC").Find(&list).Error; err != nil {
+		return nil, err
+	}
+	for i := range list {
+		list[i].ASNs = list[i].ASNList()
+	}
+	return list, nil
 }
 
 func (r *Repository) GetCustomer(ctx context.Context, id uint64) (*model.Customer, error) {
@@ -418,6 +456,7 @@ func (r *Repository) GetCustomer(ctx context.Context, id uint64) (*model.Custome
 	if err := r.db.WithContext(ctx).First(&item, id).Error; err != nil {
 		return nil, err
 	}
+	item.ASNs = item.ASNList()
 	return &item, nil
 }
 
@@ -428,17 +467,95 @@ func (r *Repository) CreateCustomer(ctx context.Context, item *model.Customer) e
 	if item.ExtraPrefixesV6JSON == "" {
 		item.ExtraPrefixesV6JSON = "[]"
 	}
-	return r.db.WithContext(ctx).Create(item).Error
+	normalizeCustomerASNs(item)
+
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(item).Error; err != nil {
+			return err
+		}
+		maxV4 := item.MaxPrefixesV4
+		if maxV4 < 0 {
+			maxV4 = 100000
+		}
+		maxV6 := item.MaxPrefixesV6
+		if maxV6 < 0 {
+			maxV6 = 100000
+		}
+		dropPct := item.DropGuardPct
+		if dropPct <= 0 {
+			dropPct = 80
+		}
+		defPol := model.IRRPolicy{
+			CustomerID:          item.ID,
+			PolicyCode:          "DEFAULT",
+			DisplayName:         "Default Customer IRR Policy",
+			BoundASNsJSON:       "[]",
+			OriginASN:           item.ASN,
+			OriginASNV6:         item.ASNV6,
+			AsSetV4:             item.AsSetV4,
+			AsSetV6:             item.AsSetV6,
+			IRRServer:           item.IRRServer,
+			AggregateEnabled:    item.AggregateEnabled,
+			MaxMaskV4:           item.MaxMaskV4,
+			MaxMaskV6:           item.MaxMaskV6,
+			MaxPrefixesV4:       maxV4,
+			MaxPrefixesV6:       maxV6,
+			DropGuardPct:        dropPct,
+			ExtraPrefixesV4JSON: item.ExtraPrefixesV4JSON,
+			ExtraPrefixesV6JSON: item.ExtraPrefixesV6JSON,
+			SharedPrefixList:    false,
+			IsDefault:           true,
+			Enabled:             item.Enabled,
+		}
+		return tx.Create(&defPol).Error
+	})
 }
 
 func (r *Repository) UpdateCustomer(ctx context.Context, item *model.Customer) error {
+	return r.UpdateCustomerWithPolicySync(ctx, item, true)
+}
+
+func (r *Repository) UpdateCustomerWithPolicySync(ctx context.Context, item *model.Customer, syncDefaultPolicy bool) error {
 	if item.ExtraPrefixesV4JSON == "" {
 		item.ExtraPrefixesV4JSON = "[]"
 	}
 	if item.ExtraPrefixesV6JSON == "" {
 		item.ExtraPrefixesV6JSON = "[]"
 	}
-	return r.db.WithContext(ctx).Save(item).Error
+	normalizeCustomerASNs(item)
+
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(item).Error; err != nil {
+			return err
+		}
+		if syncDefaultPolicy {
+			var defPol model.IRRPolicy
+			err := tx.Where("customer_id = ? AND is_default = ?", item.ID, true).First(&defPol).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				err = tx.Where("customer_id = ?", item.ID).Order("id ASC").First(&defPol).Error
+			}
+			if err == nil {
+				defPol.OriginASN = item.ASN
+				defPol.OriginASNV6 = item.ASNV6
+				defPol.AsSetV4 = item.AsSetV4
+				defPol.AsSetV6 = item.AsSetV6
+				defPol.IRRServer = item.IRRServer
+				defPol.AggregateEnabled = item.AggregateEnabled
+				defPol.MaxMaskV4 = item.MaxMaskV4
+				defPol.MaxMaskV6 = item.MaxMaskV6
+				defPol.MaxPrefixesV4 = item.MaxPrefixesV4
+				defPol.MaxPrefixesV6 = item.MaxPrefixesV6
+				defPol.DropGuardPct = item.DropGuardPct
+				defPol.ExtraPrefixesV4JSON = item.ExtraPrefixesV4JSON
+				defPol.ExtraPrefixesV6JSON = item.ExtraPrefixesV6JSON
+				defPol.Enabled = item.Enabled
+				if err := tx.Save(&defPol).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func (r *Repository) DeleteCustomer(ctx context.Context, id uint64) error {
@@ -449,7 +566,285 @@ func (r *Repository) DeleteCustomer(ctx context.Context, id uint64) error {
 	if peerCount > 0 {
 		return errors.New("cannot delete customer while active BGP peers exist")
 	}
-	return r.db.WithContext(ctx).Delete(&model.Customer{}, id).Error
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		_ = tx.Where("customer_id = ?", id).Delete(&model.IRRRevision{}).Error
+		_ = tx.Where("customer_id = ?", id).Delete(&model.IRRSnapshot{}).Error
+		_ = tx.Where("customer_id = ?", id).Delete(&model.IRRPolicy{}).Error
+		return tx.Delete(&model.Customer{}, id).Error
+	})
+}
+
+func normalizeIRRPolicy(pol *model.IRRPolicy) {
+	pol.PolicyCode = strings.ToUpper(strings.TrimSpace(pol.PolicyCode))
+	if pol.PolicyCode == "" {
+		pol.PolicyCode = "DEFAULT"
+	}
+	pol.DisplayName = strings.TrimSpace(pol.DisplayName)
+	if pol.ExtraPrefixesV4JSON == "" {
+		pol.ExtraPrefixesV4JSON = "[]"
+	}
+	if pol.ExtraPrefixesV6JSON == "" {
+		pol.ExtraPrefixesV6JSON = "[]"
+	}
+	bound := pol.BoundASNs
+	if bound == nil {
+		bound = pol.BoundASNList()
+	}
+	seen := make(map[uint32]bool)
+	cleanBound := make([]uint32, 0, len(bound))
+	for _, asn := range bound {
+		if asn > 0 && !seen[asn] {
+			seen[asn] = true
+			cleanBound = append(cleanBound, asn)
+		}
+	}
+	pol.BoundASNs = cleanBound
+	bBytes, _ := json.Marshal(cleanBound)
+	pol.BoundASNsJSON = model.LongText(bBytes)
+	if pol.OriginASN == 0 && len(cleanBound) > 0 {
+		pol.OriginASN = cleanBound[0]
+	}
+}
+
+func (r *Repository) ListIRRPolicies(ctx context.Context, customerID uint64) ([]model.IRRPolicy, error) {
+	q := r.db.WithContext(ctx).Model(&model.IRRPolicy{})
+	if customerID > 0 {
+		q = q.Where("customer_id = ?", customerID)
+	}
+	var policies []model.IRRPolicy
+	if err := q.Order("customer_id ASC, is_default DESC, id ASC").Find(&policies).Error; err != nil {
+		return nil, err
+	}
+	return r.enrichIRRPolicies(ctx, policies)
+}
+
+func (r *Repository) enrichIRRPolicies(ctx context.Context, policies []model.IRRPolicy) ([]model.IRRPolicy, error) {
+	if len(policies) == 0 {
+		return policies, nil
+	}
+	var customers []model.Customer
+	_ = r.db.WithContext(ctx).Find(&customers)
+	custMap := make(map[uint64]model.Customer, len(customers))
+	for _, c := range customers {
+		c.ASNs = c.ASNList()
+		custMap[c.ID] = c
+	}
+
+	polIDs := make([]uint64, len(policies))
+	for i := range policies {
+		polIDs[i] = policies[i].ID
+	}
+	var snaps []model.IRRSnapshot
+	_ = r.db.WithContext(ctx).
+		Omit("canonical_prefixes_text").
+		Where("policy_id IN ?", polIDs).
+		Order("address_family ASC").
+		Find(&snaps)
+	snapByPol := make(map[uint64][]model.IRRSnapshot, len(policies))
+	for _, s := range snaps {
+		snapByPol[s.PolicyID] = append(snapByPol[s.PolicyID], s)
+	}
+
+	for i := range policies {
+		policies[i].BoundASNs = policies[i].BoundASNList()
+		policies[i].Snapshots = snapByPol[policies[i].ID]
+		if policies[i].Snapshots == nil {
+			policies[i].Snapshots = []model.IRRSnapshot{}
+		}
+		if c, ok := custMap[policies[i].CustomerID]; ok {
+			policies[i].CustomerCode = c.CustomerCode
+			policies[i].CustomerName = c.CustomerName
+			policies[i].CustomerASNs = c.ASNs
+		}
+	}
+	return policies, nil
+}
+
+func (r *Repository) GetIRRPolicy(ctx context.Context, id uint64) (*model.IRRPolicy, error) {
+	var pol model.IRRPolicy
+	if err := r.db.WithContext(ctx).First(&pol, id).Error; err != nil {
+		return nil, err
+	}
+	enriched, err := r.enrichIRRPolicies(ctx, []model.IRRPolicy{pol})
+	if err != nil {
+		return nil, err
+	}
+	return &enriched[0], nil
+}
+
+func (r *Repository) GetDefaultIRRPolicyForCustomer(ctx context.Context, customerID uint64) (*model.IRRPolicy, error) {
+	var pol model.IRRPolicy
+	err := r.db.WithContext(ctx).Where("customer_id = ? AND is_default = ?", customerID, true).First(&pol).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		err = r.db.WithContext(ctx).Where("customer_id = ?", customerID).Order("id ASC").First(&pol).Error
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		cust, cErr := r.GetCustomer(ctx, customerID)
+		if cErr != nil {
+			return nil, cErr
+		}
+		pol = model.IRRPolicy{
+			CustomerID:          cust.ID,
+			PolicyCode:          "DEFAULT",
+			DisplayName:         "Default Customer IRR Policy",
+			BoundASNsJSON:       "[]",
+			OriginASN:           cust.ASN,
+			OriginASNV6:         cust.ASNV6,
+			AsSetV4:             cust.AsSetV4,
+			AsSetV6:             cust.AsSetV6,
+			IRRServer:           cust.IRRServer,
+			AggregateEnabled:    cust.AggregateEnabled,
+			MaxMaskV4:           cust.MaxMaskV4,
+			MaxMaskV6:           cust.MaxMaskV6,
+			MaxPrefixesV4:       cust.MaxPrefixesV4,
+			MaxPrefixesV6:       cust.MaxPrefixesV6,
+			DropGuardPct:        cust.DropGuardPct,
+			ExtraPrefixesV4JSON: cust.ExtraPrefixesV4JSON,
+			ExtraPrefixesV6JSON: cust.ExtraPrefixesV6JSON,
+			IsDefault:           true,
+			Enabled:             cust.Enabled,
+		}
+		normalizeIRRPolicy(&pol)
+		if createErr := r.db.WithContext(ctx).Create(&pol).Error; createErr != nil {
+			return nil, createErr
+		}
+		return r.GetIRRPolicy(ctx, pol.ID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return r.GetIRRPolicy(ctx, pol.ID)
+}
+
+// ResolveIRRPolicyForPeer selects an explicit policyID if > 0, or matches a policy bound to peerASN,
+// falling back to the Customer's shared/default IRRPolicy.
+func (r *Repository) ResolveIRRPolicyForPeer(ctx context.Context, customerID, policyID uint64, peerASN uint32) (*model.IRRPolicy, error) {
+	if policyID > 0 {
+		pol, err := r.GetIRRPolicy(ctx, policyID)
+		if err != nil {
+			return nil, err
+		}
+		if pol.CustomerID != customerID {
+			return nil, fmt.Errorf("IRR policy %d does not belong to customer %d", policyID, customerID)
+		}
+		return pol, nil
+	}
+	policies, err := r.ListIRRPolicies(ctx, customerID)
+	if err == nil && len(policies) > 0 {
+		if peerASN > 0 {
+			for i := range policies {
+				for _, b := range policies[i].BoundASNList() {
+					if b == peerASN {
+						return &policies[i], nil
+					}
+				}
+			}
+		}
+		for i := range policies {
+			if len(policies[i].BoundASNList()) == 0 && policies[i].IsDefault {
+				return &policies[i], nil
+			}
+		}
+		for i := range policies {
+			if len(policies[i].BoundASNList()) == 0 {
+				return &policies[i], nil
+			}
+		}
+		return &policies[0], nil
+	}
+	return r.GetDefaultIRRPolicyForCustomer(ctx, customerID)
+}
+
+func (r *Repository) CreateIRRPolicy(ctx context.Context, pol *model.IRRPolicy) error {
+	normalizeIRRPolicy(pol)
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existingCount int64
+		_ = tx.Model(&model.IRRPolicy{}).Where("customer_id = ?", pol.CustomerID).Count(&existingCount).Error
+		if existingCount == 0 {
+			pol.IsDefault = true
+		} else if pol.IsDefault {
+			_ = tx.Model(&model.IRRPolicy{}).Where("customer_id = ?", pol.CustomerID).Update("is_default", false).Error
+		}
+		if err := tx.Create(pol).Error; err != nil {
+			return err
+		}
+		if pol.IsDefault {
+			return syncPolicyToCustomerSummaryTx(tx, pol)
+		}
+		return nil
+	})
+}
+
+func (r *Repository) UpdateIRRPolicy(ctx context.Context, pol *model.IRRPolicy) error {
+	normalizeIRRPolicy(pol)
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if pol.IsDefault {
+			_ = tx.Model(&model.IRRPolicy{}).
+				Where("customer_id = ? AND id <> ?", pol.CustomerID, pol.ID).
+				Update("is_default", false).Error
+		}
+		if err := tx.Save(pol).Error; err != nil {
+			return err
+		}
+		if pol.IsDefault {
+			return syncPolicyToCustomerSummaryTx(tx, pol)
+		}
+		return nil
+	})
+}
+
+func syncPolicyToCustomerSummaryTx(tx *gorm.DB, pol *model.IRRPolicy) error {
+	return tx.Model(&model.Customer{}).Where("id = ?", pol.CustomerID).Updates(map[string]any{
+		"as_set_v4":              pol.AsSetV4,
+		"as_set_v6":              pol.AsSetV6,
+		"irr_server":             pol.IRRServer,
+		"aggregate_enabled":      pol.AggregateEnabled,
+		"max_mask_v4":            pol.MaxMaskV4,
+		"max_mask_v6":            pol.MaxMaskV6,
+		"max_prefixes_v4":        pol.MaxPrefixesV4,
+		"max_prefixes_v6":        pol.MaxPrefixesV6,
+		"drop_guard_pct":         pol.DropGuardPct,
+		"extra_prefixes_v4_json": pol.ExtraPrefixesV4JSON,
+		"extra_prefixes_v6_json": pol.ExtraPrefixesV6JSON,
+	}).Error
+}
+
+func (r *Repository) DeleteIRRPolicy(ctx context.Context, id uint64) error {
+	pol, err := r.GetIRRPolicy(ctx, id)
+	if err != nil {
+		return err
+	}
+	var peerRefs int64
+	if err := r.db.WithContext(ctx).Model(&model.Peer{}).Where("irr_policy_id = ?", id).Count(&peerRefs).Error; err != nil {
+		return err
+	}
+	if peerRefs > 0 {
+		return errors.New("cannot delete IRR policy while BGP peer templates are bound to it")
+	}
+	var totalPolicies int64
+	if err := r.db.WithContext(ctx).Model(&model.IRRPolicy{}).Where("customer_id = ?", pol.CustomerID).Count(&totalPolicies).Error; err != nil {
+		return err
+	}
+	if totalPolicies <= 1 {
+		return errors.New("cannot delete the customer's only remaining IRR policy")
+	}
+
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		_ = tx.Where("policy_id = ?", id).Delete(&model.IRRRevision{}).Error
+		_ = tx.Where("policy_id = ?", id).Delete(&model.IRRSnapshot{}).Error
+		if err := tx.Delete(&model.IRRPolicy{}, id).Error; err != nil {
+			return err
+		}
+		if pol.IsDefault {
+			var nextDefault model.IRRPolicy
+			if err := tx.Where("customer_id = ?", pol.CustomerID).Order("id ASC").First(&nextDefault).Error; err == nil {
+				nextDefault.IsDefault = true
+				_ = tx.Save(&nextDefault).Error
+				_ = syncPolicyToCustomerSummaryTx(tx, &nextDefault)
+			}
+		}
+		return nil
+	})
 }
 
 // --- Peers ---
@@ -457,6 +852,7 @@ func (r *Repository) DeleteCustomer(ctx context.Context, id uint64) error {
 type PeerFilter struct {
 	RouterID        uint64
 	CustomerID      uint64
+	IRRPolicyID     uint64
 	LogicalSystem   *string
 	RoutingInstance *string
 	SyncMode        string
@@ -470,6 +866,9 @@ func (r *Repository) ListPeers(ctx context.Context, f PeerFilter) ([]model.Peer,
 	}
 	if f.CustomerID > 0 {
 		q = q.Where("customer_id = ?", f.CustomerID)
+	}
+	if f.IRRPolicyID > 0 {
+		q = q.Where("irr_policy_id = ?", f.IRRPolicyID)
 	}
 	if f.LogicalSystem != nil {
 		q = q.Where("logical_system = ?", *f.LogicalSystem)
@@ -499,7 +898,21 @@ func (r *Repository) enrichPeers(ctx context.Context, peers []model.Peer) ([]mod
 	_ = r.db.WithContext(ctx).Find(&customers)
 	custMap := make(map[uint64]model.Customer, len(customers))
 	for _, c := range customers {
+		c.ASNs = c.ASNList()
 		custMap[c.ID] = c
+	}
+
+	var policies []model.IRRPolicy
+	_ = r.db.WithContext(ctx).Find(&policies)
+	polMap := make(map[uint64]model.IRRPolicy, len(policies))
+	defPolByCust := make(map[uint64]model.IRRPolicy, len(customers))
+	for _, p := range policies {
+		polMap[p.ID] = p
+		if p.IsDefault {
+			defPolByCust[p.CustomerID] = p
+		} else if _, exists := defPolByCust[p.CustomerID]; !exists {
+			defPolByCust[p.CustomerID] = p
+		}
 	}
 
 	var routers []model.Router
@@ -514,8 +927,37 @@ func (r *Repository) enrichPeers(ctx context.Context, peers []model.Peer) ([]mod
 		if c, ok := custMap[peers[i].CustomerID]; ok {
 			peers[i].CustomerCode = c.CustomerCode
 			peers[i].CustomerName = c.CustomerName
-			peers[i].CustomerASN = c.EffectiveASN(peers[i].AddressFamily)
+			if peers[i].PeerASN > 0 {
+				peers[i].CustomerASN = peers[i].PeerASN
+			} else {
+				peers[i].CustomerASN = c.EffectiveASN(peers[i].AddressFamily)
+			}
+		} else if peers[i].PeerASN > 0 {
+			peers[i].CustomerASN = peers[i].PeerASN
 		}
+
+		var boundPol model.IRRPolicy
+		var hasPol bool
+		if peers[i].IRRPolicyID > 0 {
+			boundPol, hasPol = polMap[peers[i].IRRPolicyID]
+		}
+		if !hasPol {
+			boundPol, hasPol = defPolByCust[peers[i].CustomerID]
+			if hasPol && peers[i].IRRPolicyID == 0 {
+				peers[i].IRRPolicyID = boundPol.ID
+			}
+		}
+		if hasPol {
+			peers[i].IRRPolicyCode = boundPol.PolicyCode
+			if peers[i].AddressFamily == 6 && strings.TrimSpace(boundPol.AsSetV6) != "" {
+				peers[i].IRRQueryTarget = strings.TrimSpace(boundPol.AsSetV6)
+			} else if strings.TrimSpace(boundPol.AsSetV4) != "" {
+				peers[i].IRRQueryTarget = strings.TrimSpace(boundPol.AsSetV4)
+			} else if peers[i].CustomerASN > 0 {
+				peers[i].IRRQueryTarget = fmt.Sprintf("AS%d", peers[i].CustomerASN)
+			}
+		}
+
 		if rt, ok := rtrMap[peers[i].RouterID]; ok {
 			peers[i].RouterName = rt.Name
 			peers[i].SiteCode = rt.SiteCode
@@ -565,11 +1007,30 @@ func (r *Repository) DeletePeer(ctx context.Context, id uint64) error {
 	return r.db.WithContext(ctx).Delete(&model.Peer{}, id).Error
 }
 
-// --- IRR Snapshots & Revisions (Track 1) ---
+// --- IRR Snapshots & Revisions (Track 1 — Policy-Scoped + Customer Default Compatible) ---
 
-func (r *Repository) GetIRRSnapshot(ctx context.Context, customerID uint64, af int) (*model.IRRSnapshot, error) {
+func (r *Repository) resolveEffectivePolicyID(ctx context.Context, customerID, policyID uint64) uint64 {
+	if policyID > 0 {
+		return policyID
+	}
+	if customerID == 0 {
+		return 0
+	}
+	if defPol, err := r.GetDefaultIRRPolicyForCustomer(ctx, customerID); err == nil && defPol != nil {
+		return defPol.ID
+	}
+	return 0
+}
+
+func (r *Repository) GetPolicyIRRSnapshot(ctx context.Context, customerID, policyID uint64, af int) (*model.IRRSnapshot, error) {
+	effPolID := r.resolveEffectivePolicyID(ctx, customerID, policyID)
 	var snap model.IRRSnapshot
-	err := r.db.WithContext(ctx).Where("customer_id = ? AND address_family = ?", customerID, af).First(&snap).Error
+	var err error
+	if effPolID > 0 {
+		err = r.db.WithContext(ctx).Where("policy_id = ? AND address_family = ?", effPolID, af).First(&snap).Error
+	} else {
+		err = r.db.WithContext(ctx).Where("customer_id = ? AND policy_id = 0 AND address_family = ?", customerID, af).First(&snap).Error
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -579,7 +1040,25 @@ func (r *Repository) GetIRRSnapshot(ctx context.Context, customerID uint64, af i
 	return &snap, nil
 }
 
+func (r *Repository) GetIRRSnapshot(ctx context.Context, customerID uint64, af int) (*model.IRRSnapshot, error) {
+	return r.GetPolicyIRRSnapshot(ctx, customerID, 0, af)
+}
+
+func (r *Repository) ListPolicyIRRSnapshots(ctx context.Context, policyID uint64) ([]model.IRRSnapshot, error) {
+	var snaps []model.IRRSnapshot
+	err := r.db.WithContext(ctx).
+		Omit("canonical_prefixes_text").
+		Where("policy_id = ?", policyID).
+		Order("address_family ASC").
+		Find(&snaps).Error
+	return snaps, err
+}
+
 func (r *Repository) ListCustomerIRRSnapshots(ctx context.Context, customerID uint64) ([]model.IRRSnapshot, error) {
+	effPolID := r.resolveEffectivePolicyID(ctx, customerID, 0)
+	if effPolID > 0 {
+		return r.ListPolicyIRRSnapshots(ctx, effPolID)
+	}
 	var snaps []model.IRRSnapshot
 	err := r.db.WithContext(ctx).
 		Omit("canonical_prefixes_text").
@@ -589,14 +1068,21 @@ func (r *Repository) ListCustomerIRRSnapshots(ctx context.Context, customerID ui
 	return snaps, err
 }
 
-// SaveBlockedIRRSnapshot updates fetch_status & error_message WITHOUT overwriting the valid prefix list!
-func (r *Repository) SaveBlockedIRRSnapshot(ctx context.Context, customerID uint64, af int, queryTarget, status, errMsg string) error {
+// SaveBlockedPolicyIRRSnapshot updates fetch_status & error_message WITHOUT overwriting the valid prefix list!
+func (r *Repository) SaveBlockedPolicyIRRSnapshot(ctx context.Context, customerID, policyID uint64, af int, queryTarget, status, errMsg string) error {
+	effPolID := r.resolveEffectivePolicyID(ctx, customerID, policyID)
 	now := time.Now()
 	var snap model.IRRSnapshot
-	err := r.db.WithContext(ctx).Where("customer_id = ? AND address_family = ?", customerID, af).First(&snap).Error
+	var err error
+	if effPolID > 0 {
+		err = r.db.WithContext(ctx).Where("policy_id = ? AND address_family = ?", effPolID, af).First(&snap).Error
+	} else {
+		err = r.db.WithContext(ctx).Where("customer_id = ? AND policy_id = 0 AND address_family = ?", customerID, af).First(&snap).Error
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		snap = model.IRRSnapshot{
 			CustomerID:    customerID,
+			PolicyID:      effPolID,
 			AddressFamily: af,
 			QueryTarget:   queryTarget,
 			FetchStatus:   status,
@@ -617,11 +1103,16 @@ func (r *Repository) SaveBlockedIRRSnapshot(ctx context.Context, customerID uint
 	}).Error
 }
 
-// SaveValidIRRSnapshot updates irr_snapshots and appends a new IRRRevision whenever ContentSHA256 changes,
+func (r *Repository) SaveBlockedIRRSnapshot(ctx context.Context, customerID uint64, af int, queryTarget, status, errMsg string) error {
+	return r.SaveBlockedPolicyIRRSnapshot(ctx, customerID, 0, af, queryTarget, status, errMsg)
+}
+
+// SaveValidPolicyIRRSnapshot updates irr_snapshots and appends a new IRRRevision whenever ContentSHA256 changes,
 // automatically pruning revisions beyond keepRevisions.
-func (r *Repository) SaveValidIRRSnapshot(
+func (r *Repository) SaveValidPolicyIRRSnapshot(
 	ctx context.Context,
 	customerID uint64,
+	policyID uint64,
 	af int,
 	queryTarget string,
 	prefixCount int,
@@ -631,6 +1122,7 @@ func (r *Repository) SaveValidIRRSnapshot(
 	warnMsg string,
 	keepRevisions int,
 ) (*model.IRRSnapshot, *model.IRRRevision, bool, error) {
+	effPolID := r.resolveEffectivePolicyID(ctx, customerID, policyID)
 	now := time.Now()
 	var outSnap model.IRRSnapshot
 	var newRev *model.IRRRevision
@@ -638,12 +1130,18 @@ func (r *Repository) SaveValidIRRSnapshot(
 
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existing model.IRRSnapshot
-		err := tx.Where("customer_id = ? AND address_family = ?", customerID, af).First(&existing).Error
+		var err error
+		if effPolID > 0 {
+			err = tx.Where("policy_id = ? AND address_family = ?", effPolID, af).First(&existing).Error
+		} else {
+			err = tx.Where("customer_id = ? AND policy_id = 0 AND address_family = ?", customerID, af).First(&existing).Error
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			changed = true
 			d := diff.ComputeUnified("prev/empty", "irr/v1", "", canonicalText)
 			outSnap = model.IRRSnapshot{
 				CustomerID:            customerID,
+				PolicyID:              effPolID,
 				AddressFamily:         af,
 				QueryTarget:           queryTarget,
 				PrefixCount:           prefixCount,
@@ -659,6 +1157,7 @@ func (r *Repository) SaveValidIRRSnapshot(
 			}
 			rev := model.IRRRevision{
 				CustomerID:            customerID,
+				PolicyID:              effPolID,
 				AddressFamily:         af,
 				VersionNo:             1,
 				QueryTarget:           queryTarget,
@@ -723,6 +1222,7 @@ func (r *Repository) SaveValidIRRSnapshot(
 
 		rev := model.IRRRevision{
 			CustomerID:            customerID,
+			PolicyID:              effPolID,
 			AddressFamily:         af,
 			VersionNo:             nextVer,
 			QueryTarget:           queryTarget,
@@ -740,7 +1240,7 @@ func (r *Repository) SaveValidIRRSnapshot(
 		newRev = &rev
 
 		if keepRevisions > 0 {
-			if err := pruneIRRRevisionsTx(tx, customerID, af, keepRevisions); err != nil {
+			if err := pruneIRRRevisionsTx(tx, customerID, effPolID, af, keepRevisions); err != nil {
 				return err
 			}
 		}
@@ -749,12 +1249,30 @@ func (r *Repository) SaveValidIRRSnapshot(
 	return &outSnap, newRev, changed, err
 }
 
-func pruneIRRRevisionsTx(tx *gorm.DB, customerID uint64, af int, keep int) error {
+func (r *Repository) SaveValidIRRSnapshot(
+	ctx context.Context,
+	customerID uint64,
+	af int,
+	queryTarget string,
+	prefixCount int,
+	canonicalText string,
+	sha256Hex string,
+	fetchStatus string,
+	warnMsg string,
+	keepRevisions int,
+) (*model.IRRSnapshot, *model.IRRRevision, bool, error) {
+	return r.SaveValidPolicyIRRSnapshot(ctx, customerID, 0, af, queryTarget, prefixCount, canonicalText, sha256Hex, fetchStatus, warnMsg, keepRevisions)
+}
+
+func pruneIRRRevisionsTx(tx *gorm.DB, customerID, policyID uint64, af int, keep int) error {
 	var allIDs []uint64
-	if err := tx.Model(&model.IRRRevision{}).
-		Where("customer_id = ? AND address_family = ?", customerID, af).
-		Order("version_no DESC").
-		Pluck("id", &allIDs).Error; err != nil {
+	q := tx.Model(&model.IRRRevision{})
+	if policyID > 0 {
+		q = q.Where("policy_id = ? AND address_family = ?", policyID, af)
+	} else {
+		q = q.Where("customer_id = ? AND policy_id = 0 AND address_family = ?", customerID, af)
+	}
+	if err := q.Order("version_no DESC").Pluck("id", &allIDs).Error; err != nil {
 		return err
 	}
 	if len(allIDs) <= keep {
@@ -763,8 +1281,14 @@ func pruneIRRRevisionsTx(tx *gorm.DB, customerID uint64, af int, keep int) error
 	return tx.Where("id IN ?", allIDs[keep:]).Delete(&model.IRRRevision{}).Error
 }
 
-func (r *Repository) ListIRRRevisions(ctx context.Context, customerID uint64, af int) ([]model.IRRRevision, error) {
-	q := r.db.WithContext(ctx).Omit("canonical_prefixes_text", "diff_from_prev").Where("customer_id = ?", customerID)
+func (r *Repository) ListPolicyIRRRevisions(ctx context.Context, customerID, policyID uint64, af int) ([]model.IRRRevision, error) {
+	effPolID := r.resolveEffectivePolicyID(ctx, customerID, policyID)
+	q := r.db.WithContext(ctx).Omit("canonical_prefixes_text", "diff_from_prev")
+	if effPolID > 0 {
+		q = q.Where("policy_id = ?", effPolID)
+	} else {
+		q = q.Where("customer_id = ? AND policy_id = 0", customerID)
+	}
 	if af == 4 || af == 6 {
 		q = q.Where("address_family = ?", af)
 	}
@@ -773,15 +1297,27 @@ func (r *Repository) ListIRRRevisions(ctx context.Context, customerID uint64, af
 	return list, err
 }
 
-func (r *Repository) GetIRRRevisionByVersion(ctx context.Context, customerID uint64, af int, versionNo int) (*model.IRRRevision, error) {
+func (r *Repository) ListIRRRevisions(ctx context.Context, customerID uint64, af int) ([]model.IRRRevision, error) {
+	return r.ListPolicyIRRRevisions(ctx, customerID, 0, af)
+}
+
+func (r *Repository) GetPolicyIRRRevisionByVersion(ctx context.Context, customerID, policyID uint64, af int, versionNo int) (*model.IRRRevision, error) {
+	effPolID := r.resolveEffectivePolicyID(ctx, customerID, policyID)
 	var rev model.IRRRevision
-	err := r.db.WithContext(ctx).
-		Where("customer_id = ? AND address_family = ? AND version_no = ?", customerID, af, versionNo).
-		First(&rev).Error
-	if err != nil {
+	q := r.db.WithContext(ctx)
+	if effPolID > 0 {
+		q = q.Where("policy_id = ? AND address_family = ? AND version_no = ?", effPolID, af, versionNo)
+	} else {
+		q = q.Where("customer_id = ? AND policy_id = 0 AND address_family = ? AND version_no = ?", customerID, af, versionNo)
+	}
+	if err := q.First(&rev).Error; err != nil {
 		return nil, err
 	}
 	return &rev, nil
+}
+
+func (r *Repository) GetIRRRevisionByVersion(ctx context.Context, customerID uint64, af int, versionNo int) (*model.IRRRevision, error) {
+	return r.GetPolicyIRRRevisionByVersion(ctx, customerID, 0, af, versionNo)
 }
 
 // --- Router Prefix-List States & Oxidized-Style Revisions (Track 2) ---

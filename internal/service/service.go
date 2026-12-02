@@ -215,8 +215,12 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (retSumma
 	}
 	rtrWG.Wait()
 
-	// === Step 2: Stream concurrent bgpq4 lookups for all enabled customers & persist snapshots immediately ===
+	// === Step 2: Stream concurrent bgpq4 lookups for all enabled IRR Policies & persist snapshots immediately ===
 	customers, err := s.repo.ListCustomers(ctx)
+	if err != nil {
+		return "", err
+	}
+	policies, err := s.repo.ListIRRPolicies(ctx, 0)
 	if err != nil {
 		return "", err
 	}
@@ -225,9 +229,9 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (retSumma
 		return "", err
 	}
 
-	type custAFKey struct {
-		custID uint64
-		af     int
+	type polAFKey struct {
+		policyID uint64
+		af       int
 	}
 	type lightOutcome struct {
 		BlockedOverwrite   bool
@@ -236,42 +240,68 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (retSumma
 		ErrorMessage       string
 	}
 
-	// Query both IPv4 (-4) and IPv6 (-6) for every enabled customer (even if 0 BGP Peers exist yet)
-	// so IRR-only deployments and unified Dual-Stack AS-SETs stay continuously refreshed on Cron ticks.
-	activePeerAF := make(map[custAFKey]bool)
-	for _, p := range peers {
-		if p.Enabled {
-			activePeerAF[custAFKey{custID: p.CustomerID, af: p.AddressFamily}] = true
+	custEnabled := make(map[uint64]model.Customer, len(customers))
+	for _, c := range customers {
+		if c.Enabled {
+			custEnabled[c.ID] = c
+		}
+	}
+	enabledCustomersCount := len(custEnabled)
+
+	// Ensure every enabled customer has at least its default IRRPolicy initialized.
+	hasPolByCust := make(map[uint64]bool, len(customers))
+	for _, pol := range policies {
+		hasPolByCust[pol.CustomerID] = true
+	}
+	for custID := range custEnabled {
+		if !hasPolByCust[custID] {
+			if defPol, dErr := s.repo.GetDefaultIRRPolicyForCustomer(ctx, custID); dErr == nil && defPol != nil {
+				policies = append(policies, *defPol)
+			}
 		}
 	}
 
-	prevCountMap := make(map[custAFKey]int)
+	// Query both IPv4 (-4) and IPv6 (-6) for every enabled IRRPolicy (even if 0 BGP Peers exist yet)
+	// so IRR-only deployments and unified Dual-Stack AS-SETs stay continuously refreshed on Cron ticks.
+	activePeerAF := make(map[polAFKey]bool)
+	for _, p := range peers {
+		if p.Enabled && p.IRRPolicyID > 0 {
+			activePeerAF[polAFKey{policyID: p.IRRPolicyID, af: p.AddressFamily}] = true
+		}
+	}
+
+	prevCountMap := make(map[polAFKey]int)
 	var jobs []irr.JobSpec
-	enabledCustomersCount := 0
-	for _, c := range customers {
-		if !c.Enabled {
+	for _, pol := range policies {
+		if !pol.Enabled {
 			continue
 		}
-		enabledCustomersCount++
+		cust, ok := custEnabled[pol.CustomerID]
+		if !ok {
+			continue
+		}
+		effCust := pol.ToCustomerConfig(cust)
 		for _, af := range []int{4, 6} {
 			prevCount := 0
-			if snap, _ := s.repo.GetIRRSnapshot(ctx, c.ID, af); snap != nil {
+			if snap, _ := s.repo.GetPolicyIRRSnapshot(ctx, cust.ID, pol.ID, af); snap != nil {
 				prevCount = snap.PrefixCount
 			}
-			prevCountMap[custAFKey{custID: c.ID, af: af}] = prevCount
+			prevCountMap[polAFKey{policyID: pol.ID, af: af}] = prevCount
 			jobs = append(jobs, irr.JobSpec{
-				Customer:        c,
+				Customer:        effCust,
+				PolicyID:        pol.ID,
+				PolicyCode:      pol.PolicyCode,
 				AddressFamily:   af,
 				PrevPrefixCount: prevCount,
 			})
 		}
 	}
 
-	outcomeMap := make(map[custAFKey]lightOutcome, len(jobs))
+	outcomeMap := make(map[polAFKey]lightOutcome, len(jobs))
 	blockedCount, snapshotsChanged, snapshotsUnchanged := 0, 0, 0
 
 	batchStats := s.irrEngine.FetchStream(ctx, jobs, irrOpts, func(_ int, oc irr.FetchOutcome) {
-		key := custAFKey{custID: oc.CustomerID, af: oc.AddressFamily}
+		key := polAFKey{policyID: oc.PolicyID, af: oc.AddressFamily}
 		outcomeMap[key] = lightOutcome{
 			BlockedOverwrite:   oc.BlockedOverwrite,
 			DropGuardTriggered: oc.DropGuardTriggered,
@@ -279,33 +309,34 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (retSumma
 			ErrorMessage:       oc.ErrorMessage,
 		}
 		if oc.BlockedOverwrite {
-			_ = s.repo.SaveBlockedIRRSnapshot(ctx, oc.CustomerID, oc.AddressFamily, oc.QueryTarget, oc.Status, oc.ErrorMessage)
+			_ = s.repo.SaveBlockedPolicyIRRSnapshot(ctx, oc.CustomerID, oc.PolicyID, oc.AddressFamily, oc.QueryTarget, oc.Status, oc.ErrorMessage)
 			// Suppress false-positive alerts when an unused address family (no active Peer and no prior prefixes)
-			// simply has 0 registered routes in a single-stack customer's AS-SET.
+			// simply has 0 registered routes in a single-stack policy's AS-SET.
 			if oc.Status == model.FetchStatusEmptyBlocked && !activePeerAF[key] && prevCountMap[key] == 0 {
 				return
 			}
 			blockedCount++
-			s.logs.PeerSync.Warn("customer IRR fetch blocked by safeguard",
+			s.logs.PeerSync.Warn("customer IRR policy fetch blocked by safeguard",
 				"trace_id", runTraceID,
 				"cust", oc.CustomerCode,
+				"policy", oc.PolicyCode,
 				"af", oc.AddressFamily,
 				"target", oc.QueryTarget,
 				"status", oc.Status,
 				"duration_ms", oc.DurationMs,
 				"error", oc.ErrorMessage,
 			)
-			s.sendWebhookAsync(webhookURL, fmt.Sprintf("[IRR PrefixPilot] Safeguard blocked %s (IPv%d %s): %s",
-				oc.CustomerCode, oc.AddressFamily, oc.QueryTarget, oc.ErrorMessage))
+			s.sendWebhookAsync(webhookURL, fmt.Sprintf("[IRR PrefixPilot] Safeguard blocked %s/%s (IPv%d %s): %s",
+				oc.CustomerCode, oc.PolicyCode, oc.AddressFamily, oc.QueryTarget, oc.ErrorMessage))
 			return
 		}
 
-		_, _, changed, saveErr := s.repo.SaveValidIRRSnapshot(
-			ctx, oc.CustomerID, oc.AddressFamily, oc.QueryTarget,
+		_, _, changed, saveErr := s.repo.SaveValidPolicyIRRSnapshot(
+			ctx, oc.CustomerID, oc.PolicyID, oc.AddressFamily, oc.QueryTarget,
 			oc.PrefixCount, oc.CanonicalText, oc.SHA256, oc.Status, oc.ErrorMessage, irrKeep,
 		)
 		if saveErr != nil {
-			s.logs.System.Error("save IRR snapshot failed", "cust", oc.CustomerCode, "error", saveErr.Error())
+			s.logs.System.Error("save IRR snapshot failed", "cust", oc.CustomerCode, "policy", oc.PolicyCode, "error", saveErr.Error())
 			return
 		}
 		if changed {
@@ -324,12 +355,6 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (retSumma
 	autoPushQueue := make(map[uint64][]routerBatchItem)
 	inSyncCount, driftedCount, pendingCount, autoAppliedCount := 0, 0, 0, 0
 
-	custEnabled := make(map[uint64]model.Customer, len(customers))
-	for _, c := range customers {
-		if c.Enabled {
-			custEnabled[c.ID] = c
-		}
-	}
 	rtrMap := make(map[uint64]model.Router, len(routers))
 	for _, rtr := range routers {
 		rtrMap[rtr.ID] = rtr
@@ -349,14 +374,14 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (retSumma
 		}
 
 		peerTraceID := runTraceID + "-" + strconv.FormatUint(peer.ID, 10)
-		oc, hasOC := outcomeMap[custAFKey{custID: peer.CustomerID, af: peer.AddressFamily}]
+		oc, hasOC := outcomeMap[polAFKey{policyID: peer.IRRPolicyID, af: peer.AddressFamily}]
 		if hasOC && oc.BlockedOverwrite {
 			_ = s.repo.UpdatePeerSyncStatus(ctx, peer.ID, model.SyncStatusError)
 			s.logPeerEvent(peerTraceID, peer, cust, rtr, "irr_blocked", oc.ErrorMessage)
 			continue
 		}
 
-		snap, err := s.repo.GetIRRSnapshot(ctx, peer.CustomerID, peer.AddressFamily)
+		snap, err := s.repo.GetPolicyIRRSnapshot(ctx, peer.CustomerID, peer.IRRPolicyID, peer.AddressFamily)
 		if err != nil || snap == nil || snap.PrefixCount == 0 {
 			_ = s.repo.UpdatePeerSyncStatus(ctx, peer.ID, model.SyncStatusUnknown)
 			continue
@@ -400,7 +425,7 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (retSumma
 			pendingCount++
 			_ = s.repo.UpdatePeerSyncStatus(ctx, peer.ID, model.SyncStatusPendingApproval)
 			var revID *uint64
-			if rev, revErr := s.repo.GetIRRRevisionByVersion(ctx, cust.ID, peer.AddressFamily, snap.LatestVersionNo); revErr == nil && rev != nil {
+			if rev, revErr := s.repo.GetPolicyIRRRevisionByVersion(ctx, cust.ID, peer.IRRPolicyID, peer.AddressFamily, snap.LatestVersionNo); revErr == nil && rev != nil {
 				revID = &rev.ID
 			}
 			task := &model.SyncTask{
@@ -633,7 +658,7 @@ func (s *Service) recomputeSinglePeerStatus(ctx context.Context, p *model.Peer) 
 	if p.RouterID == 0 {
 		return
 	}
-	snap, _ := s.repo.GetIRRSnapshot(ctx, p.CustomerID, p.AddressFamily)
+	snap, _ := s.repo.GetPolicyIRRSnapshot(ctx, p.CustomerID, p.IRRPolicyID, p.AddressFamily)
 	if snap == nil || snap.PrefixCount == 0 {
 		return
 	}

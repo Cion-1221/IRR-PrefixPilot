@@ -84,6 +84,10 @@ func NewServer(cfg *config.Config, svc *service.Service, cipher *crypto.Cipher, 
 		authed.GET("/customers/:id/irr-revisions", s.handleListIRRRevisions)
 		authed.GET("/customers/:id/irr-diff", s.handleGetIRRDiff)
 
+		authed.GET("/irr-policies", s.handleListIRRPolicies)
+		authed.GET("/irr-policies/:id/revisions", s.handleListPolicyRevisions)
+		authed.GET("/irr-policies/:id/diff", s.handleGetPolicyDiff)
+
 		authed.GET("/peers", s.handleListPeers)
 		authed.GET("/peers/:id", s.handleGetPeer)
 		authed.GET("/peers/:id/bgp-config", s.handleGetPeerBGPConfig)
@@ -127,6 +131,11 @@ func NewServer(cfg *config.Config, svc *service.Service, cipher *crypto.Cipher, 
 			opWrite.PUT("/customers/:id", s.handleUpdateCustomer)
 			opWrite.DELETE("/customers/:id", s.handleDeleteCustomer)
 			opWrite.POST("/customers/:id/refresh-irr", s.handleRefreshCustomerIRR)
+
+			opWrite.POST("/irr-policies", s.handleCreateIRRPolicy)
+			opWrite.PUT("/irr-policies/:id", s.handleUpdateIRRPolicy)
+			opWrite.DELETE("/irr-policies/:id", s.handleDeleteIRRPolicy)
+			opWrite.POST("/irr-policies/:id/refresh", s.handleRefreshIRRPolicy)
 
 			opWrite.POST("/peers/preview-config", s.handlePreviewPeerConfig)
 			opWrite.POST("/peers", s.handleCreatePeers)
@@ -1163,11 +1172,12 @@ func (s *Server) handleDeleteProductProfile(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "product profile deleted"})
 }
 
-// --- Customers & IRR Revisions ---
+// --- Customers, Multi-ASN & IRR Policy Pool ---
 
 type customerView struct {
 	model.Customer
-	Snapshots []model.IRRSnapshot `json:"snapshots"`
+	IRRPolicies []model.IRRPolicy   `json:"irr_policies"`
+	Snapshots   []model.IRRSnapshot `json:"snapshots"`
 }
 
 func (s *Server) handleListCustomers(c *gin.Context) {
@@ -1177,14 +1187,32 @@ func (s *Server) handleListCustomers(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	allPolicies, _ := s.svc.Repo().ListIRRPolicies(ctx, 0)
+	polByCust := make(map[uint64][]model.IRRPolicy, len(list))
+	for _, pol := range allPolicies {
+		polByCust[pol.CustomerID] = append(polByCust[pol.CustomerID], pol)
+	}
+
 	out := make([]customerView, len(list))
 	for i, cust := range list {
-		snaps, _ := s.svc.Repo().ListCustomerIRRSnapshots(ctx, cust.ID)
-		// Strip multi-thousand-line text from list summary to keep table payload light.
-		for j := range snaps {
-			snaps[j].CanonicalPrefixesText = ""
+		pols := polByCust[cust.ID]
+		if pols == nil {
+			pols = []model.IRRPolicy{}
 		}
-		out[i] = customerView{Customer: cust, Snapshots: snaps}
+		var snaps []model.IRRSnapshot
+		for _, pol := range pols {
+			if pol.IsDefault {
+				snaps = pol.Snapshots
+				break
+			}
+		}
+		if len(snaps) == 0 && len(pols) > 0 {
+			snaps = pols[0].Snapshots
+		}
+		if snaps == nil {
+			snaps = []model.IRRSnapshot{}
+		}
+		out[i] = customerView{Customer: cust, IRRPolicies: pols, Snapshots: snaps}
 	}
 	c.JSON(http.StatusOK, out)
 }
@@ -1194,26 +1222,45 @@ type customerUpsertResp struct {
 	Outcomes []irr.FetchOutcome `json:"outcomes,omitempty"`
 }
 
-func (s *Server) handleCreateCustomer(c *gin.Context) {
-	var item model.Customer
-	if err := c.ShouldBindJSON(&item); err != nil || strings.TrimSpace(item.CustomerCode) == "" || item.ASN == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "customer_code and valid asn are required"})
-		return
+func normalizeCustomerPayload(item *model.Customer) error {
+	if len(item.ASNs) > 0 {
+		for _, entry := range item.ASNs {
+			if entry.ASN == 0 {
+				return errors.New("every customer ASN entry must have a positive ASN")
+			}
+		}
+		if item.ASN == 0 {
+			item.ASN = item.ASNs[0].ASN
+			item.ASNV6 = item.ASNs[0].ASNV6
+		}
 	}
-	item.ID = 0
+	if strings.TrimSpace(item.CustomerCode) == "" || item.ASN == 0 {
+		return errors.New("customer_code and valid asn are required")
+	}
 	item.CustomerCode = strings.ToUpper(strings.TrimSpace(item.CustomerCode))
 	normIRRd, irrErr := irr.ValidateIRRServerHost(item.IRRServer)
 	if irrErr != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": irrErr.Error()})
-		return
+		return irrErr
 	}
 	item.IRRServer = normIRRd
 	if item.MaxMaskV4 < 0 || item.MaxMaskV4 > 32 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v4 must be 0 (inherit global) or 1-32"})
-		return
+		return errors.New("max_mask_v4 must be 0 (inherit global) or 1-32")
 	}
 	if item.MaxMaskV6 < 0 || item.MaxMaskV6 > 128 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v6 must be 0 (inherit global) or 1-128"})
+		return errors.New("max_mask_v6 must be 0 (inherit global) or 1-128")
+	}
+	return nil
+}
+
+func (s *Server) handleCreateCustomer(c *gin.Context) {
+	var item model.Customer
+	if err := c.ShouldBindJSON(&item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	item.ID = 0
+	if err := normalizeCustomerPayload(&item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	if item.MaxPrefixesV4 <= 0 {
@@ -1255,22 +1302,27 @@ func (s *Server) handleUpdateCustomer(c *gin.Context) {
 	}
 	item.ID = existing.ID
 	item.CreatedAt = existing.CreatedAt
-	item.CustomerCode = strings.ToUpper(strings.TrimSpace(item.CustomerCode))
-	normIRRd, irrErr := irr.ValidateIRRServerHost(item.IRRServer)
-	if irrErr != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": irrErr.Error()})
+
+	profileOnly := c.Query("profile_only") == "1"
+	if profileOnly {
+		item.AsSetV4 = existing.AsSetV4
+		item.AsSetV6 = existing.AsSetV6
+		item.IRRServer = existing.IRRServer
+		item.AggregateEnabled = existing.AggregateEnabled
+		item.MaxMaskV4 = existing.MaxMaskV4
+		item.MaxMaskV6 = existing.MaxMaskV6
+		item.MaxPrefixesV4 = existing.MaxPrefixesV4
+		item.MaxPrefixesV6 = existing.MaxPrefixesV6
+		item.DropGuardPct = existing.DropGuardPct
+		item.ExtraPrefixesV4JSON = existing.ExtraPrefixesV4JSON
+		item.ExtraPrefixesV6JSON = existing.ExtraPrefixesV6JSON
+	}
+
+	if err := normalizeCustomerPayload(&item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	item.IRRServer = normIRRd
-	if item.MaxMaskV4 < 0 || item.MaxMaskV4 > 32 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v4 must be 0 (inherit global) or 1-32"})
-		return
-	}
-	if item.MaxMaskV6 < 0 || item.MaxMaskV6 > 128 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v6 must be 0 (inherit global) or 1-128"})
-		return
-	}
-	if err := s.svc.Repo().UpdateCustomer(c.Request.Context(), &item); err != nil {
+	if err := s.svc.Repo().UpdateCustomerWithPolicySync(c.Request.Context(), &item, !profileOnly); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -1306,6 +1358,385 @@ func (s *Server) handleRefreshCustomerIRR(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"outcomes": outcomes})
+}
+
+type irrPolicyReq struct {
+	CustomerID          uint64          `json:"customer_id"`
+	PolicyCode          string          `json:"policy_code"`
+	DisplayName         string          `json:"display_name"`
+	BoundASNs           []uint32        `json:"bound_asns"`
+	OriginASN           uint32          `json:"origin_asn"`
+	OriginASNV6         uint32          `json:"origin_asn_v6"`
+	AsSetV4             string          `json:"as_set_v4"`
+	AsSetV6             string          `json:"as_set_v6"`
+	IRRServer           string          `json:"irr_server"`
+	AggregateEnabled    *bool           `json:"aggregate_enabled"`
+	MaxMaskV4           *int            `json:"max_mask_v4"`
+	MaxMaskV6           *int            `json:"max_mask_v6"`
+	MaxPrefixesV4       *int            `json:"max_prefixes_v4"`
+	MaxPrefixesV6       *int            `json:"max_prefixes_v6"`
+	DropGuardPct        *int            `json:"drop_guard_pct"`
+	ExtraPrefixesV4JSON *model.LongText `json:"extra_prefixes_v4_json"`
+	ExtraPrefixesV6JSON *model.LongText `json:"extra_prefixes_v6_json"`
+	SharedPrefixList    *bool           `json:"shared_prefix_list"`
+	IsDefault           *bool           `json:"is_default"`
+	Enabled             *bool           `json:"enabled"`
+	Remark              string          `json:"remark"`
+}
+
+type irrPolicyUpsertResp struct {
+	model.IRRPolicy
+	Outcomes []irr.FetchOutcome `json:"outcomes,omitempty"`
+}
+
+func (s *Server) handleListIRRPolicies(c *gin.Context) {
+	var custID uint64
+	if v, err := strconv.ParseUint(c.Query("customer_id"), 10, 64); err == nil && v > 0 {
+		custID = v
+	}
+	list, err := s.svc.Repo().ListIRRPolicies(c.Request.Context(), custID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+func (s *Server) handleCreateIRRPolicy(c *gin.Context) {
+	var req irrPolicyReq
+	if err := c.ShouldBindJSON(&req); err != nil || req.CustomerID == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "customer_id is required"})
+		return
+	}
+	ctx := c.Request.Context()
+	cust, err := s.svc.Repo().GetCustomer(ctx, req.CustomerID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "customer not found"})
+		return
+	}
+	for _, b := range req.BoundASNs {
+		if b > 0 && !cust.HasASN(b) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("ASN %d is not registered under customer %s", b, cust.CustomerCode)})
+			return
+		}
+	}
+	normIRRd, irrErr := irr.ValidateIRRServerHost(req.IRRServer)
+	if irrErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": irrErr.Error()})
+		return
+	}
+
+	agg := true
+	if req.AggregateEnabled != nil {
+		agg = *req.AggregateEnabled
+	}
+	maskV4, maskV6 := 0, 0
+	if req.MaxMaskV4 != nil {
+		maskV4 = *req.MaxMaskV4
+	}
+	if req.MaxMaskV6 != nil {
+		maskV6 = *req.MaxMaskV6
+	}
+	if maskV4 < 0 || maskV4 > 32 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v4 must be 0 (inherit global) or 1-32"})
+		return
+	}
+	if maskV6 < 0 || maskV6 > 128 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v6 must be 0 (inherit global) or 1-128"})
+		return
+	}
+	maxPfxV4, maxPfxV6 := 100000, 100000
+	if req.MaxPrefixesV4 != nil && *req.MaxPrefixesV4 >= 0 {
+		maxPfxV4 = *req.MaxPrefixesV4
+	}
+	if req.MaxPrefixesV6 != nil && *req.MaxPrefixesV6 >= 0 {
+		maxPfxV6 = *req.MaxPrefixesV6
+	}
+	dropPct := 80
+	if req.DropGuardPct != nil && *req.DropGuardPct > 0 {
+		dropPct = *req.DropGuardPct
+	}
+	sharedPL := false
+	if req.SharedPrefixList != nil {
+		sharedPL = *req.SharedPrefixList
+	}
+	isDefault := false
+	if req.IsDefault != nil {
+		isDefault = *req.IsDefault
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	extraV4 := model.LongText("[]")
+	if req.ExtraPrefixesV4JSON != nil && strings.TrimSpace(string(*req.ExtraPrefixesV4JSON)) != "" {
+		extraV4 = *req.ExtraPrefixesV4JSON
+	}
+	extraV6 := model.LongText("[]")
+	if req.ExtraPrefixesV6JSON != nil && strings.TrimSpace(string(*req.ExtraPrefixesV6JSON)) != "" {
+		extraV6 = *req.ExtraPrefixesV6JSON
+	}
+
+	originASN := req.OriginASN
+	if originASN == 0 {
+		if len(req.BoundASNs) > 0 {
+			originASN = req.BoundASNs[0]
+		} else {
+			originASN = cust.ASN
+		}
+	}
+	originASNV6 := req.OriginASNV6
+	if originASNV6 == 0 {
+		originASNV6 = cust.EffectiveASNForBase(originASN, 6)
+		if originASNV6 == originASN {
+			originASNV6 = 0
+		}
+	}
+
+	pol := model.IRRPolicy{
+		CustomerID:          cust.ID,
+		PolicyCode:          strings.ToUpper(strings.TrimSpace(req.PolicyCode)),
+		DisplayName:         strings.TrimSpace(req.DisplayName),
+		BoundASNs:           req.BoundASNs,
+		OriginASN:           originASN,
+		OriginASNV6:         originASNV6,
+		AsSetV4:             strings.TrimSpace(req.AsSetV4),
+		AsSetV6:             strings.TrimSpace(req.AsSetV6),
+		IRRServer:           normIRRd,
+		AggregateEnabled:    agg,
+		MaxMaskV4:           maskV4,
+		MaxMaskV6:           maskV6,
+		MaxPrefixesV4:       maxPfxV4,
+		MaxPrefixesV6:       maxPfxV6,
+		DropGuardPct:        dropPct,
+		ExtraPrefixesV4JSON: extraV4,
+		ExtraPrefixesV6JSON: extraV6,
+		SharedPrefixList:    sharedPL,
+		IsDefault:           isDefault,
+		Enabled:             enabled,
+		Remark:              strings.TrimSpace(req.Remark),
+	}
+	if err := s.svc.Repo().CreateIRRPolicy(ctx, &pol); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	var outcomes []irr.FetchOutcome
+	if c.Query("auto_query") == "1" && pol.Enabled {
+		if oc, rErr := s.svc.RefreshIRRPolicy(ctx, pol.ID); rErr == nil {
+			outcomes = oc
+		}
+	}
+	if enriched, gErr := s.svc.Repo().GetIRRPolicy(ctx, pol.ID); gErr == nil && enriched != nil {
+		pol = *enriched
+	}
+	c.JSON(http.StatusCreated, irrPolicyUpsertResp{IRRPolicy: pol, Outcomes: outcomes})
+}
+
+func (s *Server) handleUpdateIRRPolicy(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	existing, err := s.svc.Repo().GetIRRPolicy(ctx, id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "IRR policy not found"})
+		return
+	}
+	cust, err := s.svc.Repo().GetCustomer(ctx, existing.CustomerID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "customer not found"})
+		return
+	}
+
+	var req irrPolicyReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	normIRRd, irrErr := irr.ValidateIRRServerHost(req.IRRServer)
+	if irrErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": irrErr.Error()})
+		return
+	}
+	if req.BoundASNs != nil {
+		for _, b := range req.BoundASNs {
+			if b > 0 && !cust.HasASN(b) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("ASN %d is not registered under customer %s", b, cust.CustomerCode)})
+				return
+			}
+		}
+		existing.BoundASNs = req.BoundASNs
+	}
+	if strings.TrimSpace(req.PolicyCode) != "" {
+		existing.PolicyCode = strings.ToUpper(strings.TrimSpace(req.PolicyCode))
+	}
+	existing.DisplayName = strings.TrimSpace(req.DisplayName)
+	existing.AsSetV4 = strings.TrimSpace(req.AsSetV4)
+	existing.AsSetV6 = strings.TrimSpace(req.AsSetV6)
+	existing.IRRServer = normIRRd
+	existing.Remark = strings.TrimSpace(req.Remark)
+
+	if req.OriginASN > 0 {
+		existing.OriginASN = req.OriginASN
+	} else if len(existing.BoundASNs) > 0 {
+		existing.OriginASN = existing.BoundASNs[0]
+	}
+	if req.OriginASNV6 > 0 {
+		existing.OriginASNV6 = req.OriginASNV6
+	}
+	if req.AggregateEnabled != nil {
+		existing.AggregateEnabled = *req.AggregateEnabled
+	}
+	if req.MaxMaskV4 != nil {
+		if *req.MaxMaskV4 < 0 || *req.MaxMaskV4 > 32 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v4 must be 0 (inherit global) or 1-32"})
+			return
+		}
+		existing.MaxMaskV4 = *req.MaxMaskV4
+	}
+	if req.MaxMaskV6 != nil {
+		if *req.MaxMaskV6 < 0 || *req.MaxMaskV6 > 128 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "max_mask_v6 must be 0 (inherit global) or 1-128"})
+			return
+		}
+		existing.MaxMaskV6 = *req.MaxMaskV6
+	}
+	if req.MaxPrefixesV4 != nil && *req.MaxPrefixesV4 >= 0 {
+		existing.MaxPrefixesV4 = *req.MaxPrefixesV4
+	}
+	if req.MaxPrefixesV6 != nil && *req.MaxPrefixesV6 >= 0 {
+		existing.MaxPrefixesV6 = *req.MaxPrefixesV6
+	}
+	if req.DropGuardPct != nil && *req.DropGuardPct > 0 {
+		existing.DropGuardPct = *req.DropGuardPct
+	}
+	if req.ExtraPrefixesV4JSON != nil {
+		existing.ExtraPrefixesV4JSON = *req.ExtraPrefixesV4JSON
+	}
+	if req.ExtraPrefixesV6JSON != nil {
+		existing.ExtraPrefixesV6JSON = *req.ExtraPrefixesV6JSON
+	}
+	if req.SharedPrefixList != nil {
+		existing.SharedPrefixList = *req.SharedPrefixList
+	}
+	if req.IsDefault != nil {
+		existing.IsDefault = *req.IsDefault
+	}
+	if req.Enabled != nil {
+		existing.Enabled = *req.Enabled
+	}
+
+	if err := s.svc.Repo().UpdateIRRPolicy(ctx, existing); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	var outcomes []irr.FetchOutcome
+	if c.Query("auto_query") == "1" && existing.Enabled {
+		if oc, rErr := s.svc.RefreshIRRPolicy(ctx, existing.ID); rErr == nil {
+			outcomes = oc
+		}
+	}
+	if enriched, gErr := s.svc.Repo().GetIRRPolicy(ctx, existing.ID); gErr == nil && enriched != nil {
+		existing = enriched
+	}
+	c.JSON(http.StatusOK, irrPolicyUpsertResp{IRRPolicy: *existing, Outcomes: outcomes})
+}
+
+func (s *Server) handleDeleteIRRPolicy(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := s.svc.Repo().DeleteIRRPolicy(c.Request.Context(), id); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "IRR policy deleted"})
+}
+
+func (s *Server) handleRefreshIRRPolicy(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	outcomes, err := s.svc.RefreshIRRPolicy(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"outcomes": outcomes})
+}
+
+func (s *Server) handleListPolicyRevisions(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	pol, err := s.svc.Repo().GetIRRPolicy(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "IRR policy not found"})
+		return
+	}
+	af, _ := strconv.Atoi(c.DefaultQuery("af", "4"))
+	revs, err := s.svc.Repo().ListPolicyIRRRevisions(c.Request.Context(), pol.CustomerID, pol.ID, af)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if c.Query("include_text") != "1" {
+		for i := range revs {
+			revs[i].CanonicalPrefixesText = ""
+			revs[i].DiffFromPrev = ""
+		}
+	}
+	c.JSON(http.StatusOK, revs)
+}
+
+func (s *Server) handleGetPolicyDiff(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	pol, err := s.svc.Repo().GetIRRPolicy(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "IRR policy not found"})
+		return
+	}
+	af, _ := strconv.Atoi(c.DefaultQuery("af", "4"))
+	fromVer := parseVersionQuery(c.Query("from"))
+	toVer := parseVersionQuery(c.Query("to"))
+	if fromVer <= 0 || toVer <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid from and to version numbers are required (e.g. ?from=v1&to=v2)"})
+		return
+	}
+	revFrom, err := s.svc.Repo().GetPolicyIRRRevisionByVersion(c.Request.Context(), pol.CustomerID, pol.ID, af, fromVer)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "source IRR revision not found"})
+		return
+	}
+	revTo, err := s.svc.Repo().GetPolicyIRRRevisionByVersion(c.Request.Context(), pol.CustomerID, pol.ID, af, toVer)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "target IRR revision not found"})
+		return
+	}
+	d := diff.ComputeUnified(
+		"irr/v"+strconv.Itoa(fromVer),
+		"irr/v"+strconv.Itoa(toVer),
+		string(revFrom.CanonicalPrefixesText),
+		string(revTo.CanonicalPrefixesText),
+	)
+	c.JSON(http.StatusOK, gin.H{
+		"from_version":  fromVer,
+		"to_version":    toVer,
+		"left_text":     revFrom.CanonicalPrefixesText,
+		"right_text":    revTo.CanonicalPrefixesText,
+		"added_count":   d.AddedCount,
+		"removed_count": d.RemovedCount,
+		"unified_diff":  d.Unified,
+	})
 }
 
 func (s *Server) handleListIRRRevisions(c *gin.Context) {
@@ -1376,6 +1807,9 @@ func (s *Server) handleListPeers(c *gin.Context) {
 	}
 	if v, err := strconv.ParseUint(c.Query("customer_id"), 10, 64); err == nil && v > 0 {
 		filter.CustomerID = v
+	}
+	if v, err := strconv.ParseUint(c.Query("irr_policy_id"), 10, 64); err == nil && v > 0 {
+		filter.IRRPolicyID = v
 	}
 	if q, exists := c.GetQuery("logical_system"); exists {
 		filter.LogicalSystem = &q

@@ -29,7 +29,8 @@
 
 ## 1. 核心功能概览
 
-* **纯 IRR 驱动（`bgpq4` 全场景 IPv4 + IPv6 双栈，原生支持自建或公网 IRRd）**：默认连接 `rr.ntt.net:43`，支持在 Web 端随时指定**自建或特定 IRRd 服务器地址（`bgpq4 -h host[:port]`，全局配置、一键连通探测及单客户覆盖）**，支持在 Web 端自由调整 **IPv4 / IPv6 `-m` 最大掩码长度（全局默认 `/24` 与 `/48`，支持单客户覆盖如 `/32`、`/64` 并自动联动入向策略）**；全面覆盖**单 ASN 包含 `v4+v6`** 或**独立 `IPv4 ASN` + `IPv6 ASN`**、**`IPv4 AS-SET` / `IPv6 AS-SET` 分开或相同共用**，内置**空列表拦截**、**客户级最大条数熔断**、**单次暴跌保护（`drop_guard_pct`）**三重防呆。
+* **纯 IRR 驱动（`bgpq4` 全场景 IPv4 + IPv6 双栈，原生支持自建或公网 IRRd）**：默认连接 `rr.ntt.net:43`，支持在 Web 端随时指定**自建或特定 IRRd 服务器地址（`bgpq4 -h host[:port]`，全局配置、一键连通探测及单策略覆盖）**，支持在 Web 端自由调整 **IPv4 / IPv6 `-m` 最大掩码长度（全局默认 `/24` 与 `/48`，支持单策略覆盖如 `/32`、`/64` 并自动联动入向策略）**；全面覆盖**单 ASN 包含 `v4+v6`**、**独立 `IPv6 ASN`** 以及**单客户绑定多个 ASN**，内置**空列表拦截**、**策略级最大条数熔断（默认 `100,000`，填 `0` 为无上限）**、**单次暴跌保护（`drop_guard_pct`）**三重防呆。
+* **单客户多 ASN 与共享 / 独立 IRR 策略池（Multi-ASN & Policy Pool）**：支持同一客户名下绑定多个 ASN 并配置一套或多套 IRR 策略——完美支持**多 ASN 共用同一个 `AS-SET`**（可选开启 **Shared Router Prefix-List** 生成共享 `PL-C-<SCOPE>-<CUST>-<POLICY>`，在同一台路由器上仅维护一份 40K~50K 前缀表而不重复翻倍，同时每个 BGP Peer 仍独立拥有各自的 `peer-as`、`bgp group` 与 `RP-C-...` 策略）、**不同 ASN 使用不同 `AS-SET`** 以及**部分共用 + 部分独立的混合场景**。
 * **全字典化点选与指定源 IP（Loopback IP）出向连接**：支持在 Web 端配置服务器连接路由器的**出向源 IP（如 Loopback IP，支持全局默认 + 单台 Router 独立指定）**，精准匹配路由器 `lo0` 防火墙白名单；同时支持在 Web 端自定义多台边界 Router、`logical-systems`、`routing-instances`、BGP Communities 与产品线预设（亦支持通过只读 NETCONF `Scan Dict` 一键扫描导入）。
 * **四步 BGP Peer 开局向导与永久归档**：支持单栈（`IPv4` / `IPv6`）或**一键双栈（`Dual-Stack: IPv4 + IPv6`）**同时开通并生成两套绑定记录（`PL-C-...` 与 `PL-C-...-V6`）；下拉选择 Router / LSYS / VR 并勾选 Community，一键渲染加固后的标准 Junos `set` 开局配置（杜绝 `0.0.0.0/0` / `::/0` 临时裸奔、强制黑洞 `next-hop discard`、消除 `then next term` 穿透漏洞），配置永久保存在对应 Peer 档案中。
 * **三种同步模式与双轨历史版本库**：每个 Peer 独立设置 `observe_only`（只生成不下发）、`manual_approve`（人工审批下发）、`auto_apply`（自动下发）；同时保留 `bgpq4` 历史版本与路由器实际 `prefix-list` 类 Oxidized 历史版本，集成 **Monaco 万行级虚拟滚动 Diff 对比器**（支持 **Light / Dark / Auto** 三种主题）与一键 NETCONF 回滚。

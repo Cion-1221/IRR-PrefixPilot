@@ -14,6 +14,9 @@ import (
 // RenderInput encapsulates all parameters required to assemble a hardened Junos BGP Peer configuration.
 type RenderInput struct {
 	Customer            model.Customer
+	PeerASN             uint32 // Explicit customer ASN selected for this BGP session (0 = Customer.EffectiveASN(AddressFamily))
+	IRRPolicyCode       string // Optional IRRPolicy code when SharedPrefixList is enabled
+	SharedPrefixList    bool   // When true, suggests a shared customer/policy prefix-list name across multiple Peer ASNs
 	RouterName          string
 	LogicalSystem       string // "" for root/global
 	RoutingInstance     string // "" for main table
@@ -51,6 +54,13 @@ type NamingSuggestions struct {
 
 // SuggestNames builds standardized Junos object names matching carrier conventions.
 func SuggestNames(customerCode string, asn uint32, logicalSystem, routingInstance string, af int) NamingSuggestions {
+	return SuggestNamesWithPolicy(customerCode, asn, "", false, logicalSystem, routingInstance, af)
+}
+
+// SuggestNamesWithPolicy builds standardized Junos object names, supporting either per-ASN prefix-lists
+// (`PL-C-<SCOPE>-<CUST>-AS<ASN>[-V6]`) or policy-shared prefix-lists (`PL-C-<SCOPE>-<CUST>-<POLICY>[-V6]`)
+// when multiple ASNs of the same customer share one AS-SET on the same router.
+func SuggestNamesWithPolicy(customerCode string, asn uint32, policyCode string, sharedPL bool, logicalSystem, routingInstance string, af int) NamingSuggestions {
 	cust := sanitizeIdentifier(strings.ToUpper(strings.TrimSpace(customerCode)))
 	ls := sanitizeIdentifier(strings.ToUpper(strings.TrimSpace(logicalSystem)))
 	vr := sanitizeIdentifier(strings.ToUpper(strings.TrimSpace(routingInstance)))
@@ -73,7 +83,16 @@ func SuggestNames(customerCode string, asn uint32, logicalSystem, routingInstanc
 	}
 
 	group := fmt.Sprintf("%s-AS%d%s", cust, asn, afSuffix)
-	pl := fmt.Sprintf("PL-C-%s-%s-AS%d%s", scope, cust, asn, afSuffix)
+	var pl string
+	if sharedPL {
+		polTag := sanitizeIdentifier(strings.ToUpper(strings.TrimSpace(policyCode)))
+		if polTag == "" || polTag == "DEFAULT" {
+			polTag = "SHARED"
+		}
+		pl = fmt.Sprintf("PL-C-%s-%s-%s%s", scope, cust, polTag, afSuffix)
+	} else {
+		pl = fmt.Sprintf("PL-C-%s-%s-AS%d%s", scope, cust, asn, afSuffix)
+	}
 	polIn := fmt.Sprintf("RP-C-%s-%s-AS%d%s-IN", scope, cust, asn, afSuffix)
 	polOut := fmt.Sprintf("RP-C-%s-%s-AS%d%s-OUT", scope, cust, asn, afSuffix)
 
@@ -103,9 +122,12 @@ func RenderJunosPeerConfig(in RenderInput) string {
 	if af != 6 {
 		af = 4
 	}
-	peerASN := in.Customer.EffectiveASN(af)
+	peerASN := in.PeerASN
+	if peerASN == 0 {
+		peerASN = in.Customer.EffectiveASN(af)
+	}
 
-	names := SuggestNames(in.Customer.CustomerCode, peerASN, ls, vr, af)
+	names := SuggestNamesWithPolicy(in.Customer.CustomerCode, peerASN, in.IRRPolicyCode, in.SharedPrefixList, ls, vr, af)
 	if strings.TrimSpace(in.BGPGroupName) == "" {
 		in.BGPGroupName = names.BGPGroupName
 	}

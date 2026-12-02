@@ -80,4 +80,35 @@ func TestRenderLSAndVRConfigs(t *testing.T) {
 		!strings.Contains(v6Out, "protocols bgp group DUALNET-AS65006-V6 peer-as 65006") {
 		t.Fatalf("IPv6 config failed to apply dedicated ASNV6 (65006):\n%s", v6Out)
 	}
+
+	// Test Multi-ASN Customer sharing one IRRPolicy Prefix-List across Peer AS64601 and Peer AS64602
+	multiCust := model.Customer{CustomerCode: "CUSTMULTI", ASN: 64601}
+	sharedPeer1 := RenderJunosPeerConfig(RenderInput{
+		Customer:         multiCust,
+		PeerASN:          64601,
+		IRRPolicyCode:    "SHARED-ALL",
+		SharedPrefixList: true,
+		LogicalSystem:    "LS-CORE-01",
+		AddressFamily:    4,
+		NeighborIP:       "192.0.2.10",
+		Prefixes:         []string{"198.51.100.0/22"},
+	})
+	sharedPeer2 := RenderJunosPeerConfig(RenderInput{
+		Customer:         multiCust,
+		PeerASN:          64602,
+		IRRPolicyCode:    "SHARED-ALL",
+		SharedPrefixList: true,
+		LogicalSystem:    "LS-CORE-01",
+		AddressFamily:    4,
+		NeighborIP:       "192.0.2.12",
+		Prefixes:         []string{"198.51.100.0/22"},
+	})
+	if !strings.Contains(sharedPeer1, "protocols bgp group CUSTMULTI-AS64601 peer-as 64601") ||
+		!strings.Contains(sharedPeer1, "prefix-list PL-C-LS-LS-CORE-01-CUSTMULTI-SHARED-ALL 198.51.100.0/22") {
+		t.Fatalf("sharedPeer1 unexpected output:\n%s", sharedPeer1)
+	}
+	if !strings.Contains(sharedPeer2, "protocols bgp group CUSTMULTI-AS64602 peer-as 64602") ||
+		!strings.Contains(sharedPeer2, "policy-statement RP-C-LS-LS-CORE-01-CUSTMULTI-AS64602-IN term IMPORT from prefix-list-filter PL-C-LS-LS-CORE-01-CUSTMULTI-SHARED-ALL") {
+		t.Fatalf("sharedPeer2 failed to reference shared prefix-list while keeping per-ASN policy & group:\n%s", sharedPeer2)
+	}
 }
