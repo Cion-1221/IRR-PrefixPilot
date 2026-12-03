@@ -28,13 +28,19 @@ const diffData = ref<any>(null)
 const displayMode = ref<'stanza' | 'cidr'>('stanza')
 const rollingBack = ref(false)
 
+function formatCustASNs(c: any): string {
+  const list = Array.isArray(c.asns) && c.asns.length > 0 ? c.asns : [{ asn: c.asn }]
+  if (list.length > 1) return `${list.length} ASNs: ${list.map((a: any) => `AS${a.asn}`).join(', ')}`
+  return c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`
+}
+
 const customerOptions = computed(() => [
   { value: 0, label: `All Customers (${customers.value.length})` },
   ...customers.value.map((c) => ({
     value: c.id,
     label: `${c.customer_code} — ${c.customer_name}`,
-    sublabel: `AS${c.asn}`,
-    keywords: `AS${c.asn} ${c.asn_v6 || ''}`,
+    sublabel: formatCustASNs(c),
+    keywords: `${(c.asns || []).map((a: any) => `AS${a.asn} ${a.asn} ${a.asn_v6 || ''}`).join(' ')} AS${c.asn} ${c.asn_v6 || ''}`,
   })),
 ])
 
@@ -232,7 +238,7 @@ onMounted(loadInitial)
                 <th>Prefixes</th>
                 <th>Delta</th>
                 <th>Archived At</th>
-                <th v-if="canWrite">Rollback</th>
+                <th v-if="canWrite" class="col-actions">Rollback</th>
               </tr>
             </thead>
             <tbody>
@@ -240,19 +246,21 @@ onMounted(loadInitial)
                 <td class="mono"><strong>v{{ r.version_no }}</strong></td>
                 <td><span class="badge" :class="sourceBadge(r.change_source)">{{ r.change_source }}</span></td>
                 <td class="mono">{{ r.operator }}</td>
-                <td class="mono">{{ r.prefix_count }}</td>
+                <td class="mono">{{ Number(r.prefix_count || 0).toLocaleString('en-US') }}</td>
                 <td class="mono">
                   <span style="color: var(--success)">+{{ r.added_count }}</span> /
                   <span style="color: var(--danger)">-{{ r.removed_count }}</span>
                 </td>
-                <td style="font-size: 12px; color: var(--text-muted)">
+                <td class="mono" style="font-size: 12px; color: var(--text-muted); white-space: nowrap">
                   {{ formatDateTime(r.created_at) }}
                 </td>
-                <td v-if="canWrite">
-                  <button class="btn btn-sm" :disabled="rollingBack" @click="rollbackTo(r.version_no)">
-                    <RotateCcw :size="13" />
-                    <span>Rollback to v{{ r.version_no }}</span>
-                  </button>
+                <td v-if="canWrite" class="col-actions">
+                  <div class="table-actions">
+                    <button class="btn btn-sm" :disabled="rollingBack" @click="rollbackTo(r.version_no)">
+                      <RotateCcw :size="13" />
+                      <span>Rollback to v{{ r.version_no }}</span>
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>

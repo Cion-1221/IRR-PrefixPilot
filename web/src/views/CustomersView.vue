@@ -243,7 +243,7 @@ async function saveCustomer() {
       try {
         const res = await apiRequest<{ outcomes: any[] }>(`/customers/${saved.id}/refresh-irr`, { method: 'POST' })
         const summary = (res.outcomes || [])
-          .map((o) => `IPv${o.AddressFamily}: ${o.PrefixCount} pfxs (${o.Status})`)
+          .map((o) => `IPv${o.AddressFamily}: ${Number(o.PrefixCount || 0).toLocaleString('en-US')} pfxs (${o.Status})`)
           .join(' | ')
         notify(`${createPayload.customer_code} IRR queried — ${summary}`, 'success')
         await loadCustomers()
@@ -347,10 +347,10 @@ onMounted(loadCustomers)
               <th>Customer Code</th>
               <th>Organization / Full Name</th>
               <th>Bound Customer ASNs</th>
-              <th>IRR Policy Pool (`AS-SET`)</th>
+              <th>IRR Policy Pool</th>
               <th>Service Remark</th>
               <th>Status</th>
-              <th>Actions</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -365,9 +365,9 @@ onMounted(loadCustomers)
               </td>
               <td>{{ c.customer_name }}</td>
               <td>
-                <div style="display: flex; flex-wrap: wrap; gap: 5px; align-items: center">
+                <div class="cell-row">
                   <span
-                    v-for="item in getCustomerASNs(c)"
+                    v-for="item in getCustomerASNs(c).slice(0, 4)"
                     :key="item.asn"
                     class="badge badge-neutral mono"
                     :title="item.label || `AS${item.asn}`"
@@ -376,13 +376,16 @@ onMounted(loadCustomers)
                     <template v-if="item.asn_v6 && item.asn_v6 !== item.asn"> / v6:AS{{ item.asn_v6 }}</template>
                     <template v-if="item.label"> &middot; {{ item.label }}</template>
                   </span>
-                  <span v-if="getCustomerASNs(c).length > 1" class="badge badge-info">
+                  <span v-if="getCustomerASNs(c).length > 4" class="badge badge-info">
+                    +{{ getCustomerASNs(c).length - 4 }} more
+                  </span>
+                  <span v-else-if="getCustomerASNs(c).length > 1" class="badge badge-info">
                     {{ getCustomerASNs(c).length }} ASNs
                   </span>
                 </div>
               </td>
               <td class="mono">
-                <div style="display: flex; flex-wrap: wrap; gap: 5px; align-items: center">
+                <div class="cell-row">
                   <template v-if="(c.irr_policies || []).length > 0">
                     <span
                       v-for="pol in (c.irr_policies || []).slice(0, 2)"
@@ -397,7 +400,7 @@ onMounted(loadCustomers)
                       +{{ c.irr_policies.length - 2 }} more
                     </span>
                   </template>
-                  <span v-else>{{ c.as_set_v4 || `AS${c.asn}` }}</span>
+                  <span v-else style="color: var(--text-muted); font-size: 12px">No IRR Policy</span>
                   <span v-if="queryingCustId === c.id" class="badge badge-info">Querying...</span>
                 </div>
               </td>
@@ -407,15 +410,15 @@ onMounted(loadCustomers)
                   {{ c.enabled ? 'Enabled' : 'Disabled' }}
                 </span>
               </td>
-              <td>
-                <div style="display: flex; gap: 6px; flex-wrap: wrap">
+              <td class="col-actions">
+                <div class="table-actions">
                   <button
                     class="btn btn-sm"
                     title="Configure Shared or Per-ASN IRR Policies"
                     @click="router.push({ path: '/irr', query: { customer_id: c.id } })"
                   >
                     <Globe :size="13" />
-                    <span>IRR Policies ({{ (c.irr_policies || []).length || 1 }})</span>
+                    <span>Policies ({{ (c.irr_policies || []).length }})</span>
                   </button>
                   <button
                     class="btn btn-sm"
@@ -425,11 +428,20 @@ onMounted(loadCustomers)
                     <FileCode2 :size="13" />
                     <span>Peers</span>
                   </button>
-                  <button v-if="canWrite" class="btn btn-sm" title="Edit Customer & ASNs" @click="openEditCustomer(c)">
+                  <button
+                    v-if="canWrite"
+                    class="btn btn-sm btn-icon-sm"
+                    title="Edit Customer & ASNs"
+                    @click="openEditCustomer(c)"
+                  >
                     <Pencil :size="13" />
-                    <span>Edit</span>
                   </button>
-                  <button v-if="canWrite" class="btn btn-danger btn-sm" title="Delete Customer" @click="deleteCustomer(c)">
+                  <button
+                    v-if="canWrite"
+                    class="btn btn-danger btn-sm btn-icon-sm"
+                    title="Delete Customer"
+                    @click="deleteCustomer(c)"
+                  >
                     <Trash2 :size="13" />
                   </button>
                 </div>
@@ -507,9 +519,9 @@ onMounted(loadCustomers)
                   v-for="(row, idx) in custForm.asns"
                   :key="idx"
                   class="card"
-                  style="padding: 10px 12px; background: var(--bg-subtle)"
+                  style="padding: 10px 12px; background: var(--bg-surface)"
                 >
-                  <div style="display: grid; grid-template-columns: 1.1fr 1.1fr 1.3fr auto; gap: 10px; align-items: end">
+                  <div class="asn-row-grid">
                     <div class="form-field" style="margin: 0">
                       <label>
                         <span>{{ idx === 0 ? 'Primary / IPv4 ASN' : `Additional ASN #${idx + 1}` }} <span class="req">*</span></span>
@@ -543,7 +555,7 @@ onMounted(loadCustomers)
                     </div>
                     <button
                       type="button"
-                      class="btn btn-danger btn-sm"
+                      class="btn btn-danger btn-sm btn-icon-sm"
                       :disabled="custForm.asns.length <= 1"
                       title="Remove ASN"
                       @click="removeASNRow(idx)"
@@ -557,12 +569,12 @@ onMounted(loadCustomers)
 
             <div v-if="!editingCustomer" class="form-section">
               <div class="form-section-head">
-                <span class="form-section-title">3. Initial Default IRR `AS-SET` (Optional Quick Setup)</span>
+                <span class="form-section-title">3. Initial Default IRR AS-SET (Optional Quick Setup)</span>
                 <span class="form-section-desc">Additional shared or per-ASN IRR policies can be added anytime in IRR Policies</span>
               </div>
               <div class="form-row-2">
                 <div class="form-field">
-                  <label><span>IPv4 / Shared `AS-SET`</span></label>
+                  <label><span>IPv4 / Shared AS-SET</span></label>
                   <input
                     v-model="custForm.as_set_v4"
                     class="input mono"
@@ -572,7 +584,7 @@ onMounted(loadCustomers)
                 </div>
                 <div class="form-field">
                   <label>
-                    <span>IPv6 `AS-SET`</span>
+                    <span>IPv6 AS-SET</span>
                     <button
                       v-if="custForm.as_set_v4"
                       type="button"
@@ -592,13 +604,13 @@ onMounted(loadCustomers)
               </div>
             </div>
 
-            <div v-else class="info-banner" style="margin-bottom: 14px">
+            <div v-else class="info-banner">
               <strong>IRR Policy Pool Preserved:</strong> Saving changes here updates customer identity and bound ASNs without overwriting existing IRR policies. Manage shared or ASN-specific <code>AS-SET</code> objects in
               <a
                 href="/irr"
                 @click.prevent="showCustModal = false; router.push({ path: '/irr', query: { customer_id: editingCustomer.id } })"
               >
-                IRR Policies ({{ (editingCustomer.irr_policies || []).length || 1 }})
+                IRR Policies ({{ (editingCustomer.irr_policies || []).length }})
               </a>.
             </div>
 
@@ -614,7 +626,7 @@ onMounted(loadCustomers)
               <label v-if="!editingCustomer" class="choice-card" :class="{ 'is-checked': autoQueryOnSave }">
                 <input v-model="autoQueryOnSave" type="checkbox" />
                 <span class="choice-card-body">
-                  <span class="choice-card-title">Query Live IRR (`bgpq4` v4+v6) Immediately After Saving</span>
+                  <span class="choice-card-title">Query Live IRR (<code>bgpq4</code> v4+v6) Immediately After Saving</span>
                   <span class="choice-card-sub">
                     Populates IPv4 and IPv6 prefix-list v1 snapshots right away — even if no BGP Peer is created yet.
                   </span>

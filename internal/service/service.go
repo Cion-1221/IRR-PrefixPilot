@@ -248,19 +248,6 @@ func (s *Service) RunFullPipeline(ctx context.Context, trigger string) (retSumma
 	}
 	enabledCustomersCount := len(custEnabled)
 
-	// Ensure every enabled customer has at least its default IRRPolicy initialized.
-	hasPolByCust := make(map[uint64]bool, len(customers))
-	for _, pol := range policies {
-		hasPolByCust[pol.CustomerID] = true
-	}
-	for custID := range custEnabled {
-		if !hasPolByCust[custID] {
-			if defPol, dErr := s.repo.GetDefaultIRRPolicyForCustomer(ctx, custID); dErr == nil && defPol != nil {
-				policies = append(policies, *defPol)
-			}
-		}
-	}
-
 	// Query both IPv4 (-4) and IPv6 (-6) for every enabled IRRPolicy (even if 0 BGP Peers exist yet)
 	// so IRR-only deployments and unified Dual-Stack AS-SETs stay continuously refreshed on Cron ticks.
 	activePeerAF := make(map[polAFKey]bool)

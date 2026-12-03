@@ -841,7 +841,7 @@ onMounted(loadAll)
               <th>Target Prefix-List</th>
               <th>Sync Mode</th>
               <th>Sync Status</th>
-              <th>Actions</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -852,22 +852,26 @@ onMounted(loadAll)
             </tr>
             <tr v-for="p in pagedPeers" :key="p.id">
               <td>
-                <strong class="mono">{{ p.customer_code }}</strong>
-                <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 2px">
-                  <span class="mono" style="font-size: 11.5px; color: var(--text-muted)">AS{{ p.customer_asn }}</span>
-                  <span
-                    v-if="p.irr_policy_code && p.irr_policy_code !== 'DEFAULT'"
-                    class="badge badge-info mono"
-                    :title="`IRR Target: ${p.irr_query_target || ''}`"
-                  >
-                    {{ p.irr_policy_code }}
-                  </span>
+                <div class="cell-stack">
+                  <div class="cell-row">
+                    <strong class="mono">{{ p.customer_code }}</strong>
+                    <span
+                      v-if="p.irr_policy_code && p.irr_policy_code !== 'DEFAULT'"
+                      class="badge badge-info mono"
+                      :title="`IRR Target: ${p.irr_query_target || ''}`"
+                    >
+                      {{ p.irr_policy_code }}
+                    </span>
+                  </div>
+                  <div class="mono" style="font-size: 11.5px; color: var(--text-muted)">AS{{ p.customer_asn }}</div>
                 </div>
               </td>
               <td class="mono">
                 <template v-if="p.router_id">
-                  <span v-if="p.site_code" class="badge badge-neutral" style="margin-right: 4px">{{ p.site_code }}</span>
-                  {{ p.router_name }}
+                  <div class="cell-row">
+                    <span v-if="p.site_code" class="badge badge-neutral">{{ p.site_code }}</span>
+                    <span>{{ p.router_name }}</span>
+                  </div>
                 </template>
                 <span v-else class="badge badge-neutral">Template Only</span>
               </td>
@@ -876,8 +880,10 @@ onMounted(loadAll)
                 <div style="color: var(--text-muted)">VR: {{ p.routing_instance || 'inet.0' }}</div>
               </td>
               <td class="mono">
-                {{ p.neighbor_ip }}
-                <span class="badge badge-neutral" style="margin-left: 4px">IPv{{ p.address_family }}</span>
+                <div class="cell-row">
+                  <span>{{ p.neighbor_ip }}</span>
+                  <span class="badge badge-neutral">IPv{{ p.address_family }}</span>
+                </div>
               </td>
               <td class="mono" style="font-size: 12px">{{ p.prefix_list_name }}</td>
               <td><span class="badge badge-neutral">{{ p.sync_mode }}</span></td>
@@ -885,8 +891,8 @@ onMounted(loadAll)
                 <span v-if="!p.router_id" class="badge badge-neutral">template_only</span>
                 <span v-else class="badge" :class="syncBadgeClass(p.sync_status)">{{ p.sync_status }}</span>
               </td>
-              <td>
-                <div style="display: flex; gap: 6px; flex-wrap: wrap">
+              <td class="col-actions">
+                <div class="table-actions">
                   <button class="btn btn-sm" title="View Archived BGP Config & Logs" @click="openVault(p, 'config')">
                     <FileCode2 :size="13" />
                     <span>Template</span>
@@ -900,17 +906,26 @@ onMounted(loadAll)
                     <span>Diff</span>
                   </button>
                   <button
-                    class="btn btn-sm"
+                    class="btn btn-sm btn-icon-sm"
                     title="Router Oxidized History"
                     @click="router.push({ path: '/router-history', query: { peer_id: p.id } })"
                   >
                     <History :size="13" />
                   </button>
-                  <button v-if="canWrite" class="btn btn-sm" @click="openEditPeer(p)">
+                  <button
+                    v-if="canWrite"
+                    class="btn btn-sm btn-icon-sm"
+                    title="Edit BGP Peer Template"
+                    @click="openEditPeer(p)"
+                  >
                     <Pencil :size="13" />
-                    <span>Edit</span>
                   </button>
-                  <button v-if="canWrite" class="btn btn-danger btn-sm" @click="deletePeer(p.id)">
+                  <button
+                    v-if="canWrite"
+                    class="btn btn-danger btn-sm btn-icon-sm"
+                    title="Delete BGP Peer Template"
+                    @click="deletePeer(p.id)"
+                  >
                     <Trash2 :size="13" />
                   </button>
                 </div>
@@ -1016,8 +1031,11 @@ onMounted(loadAll)
                 </div>
 
                 <div class="form-field">
-                  <label><span>Bound IRR Policy (`AS-SET`) <span class="req">*</span></span></label>
+                  <label><span>Bound IRR Policy (AS-SET) <span class="req">*</span></span></label>
                   <select v-model.number="form.irr_policy_id" class="select mono" @change="onWizardPolicyChange">
+                    <option v-if="!wizardCustomerPolicies.length" :value="0">
+                      [AUTO] Default Origin AS{{ form.peer_asn }} Policy
+                    </option>
                     <option v-for="pol in wizardCustomerPolicies" :key="pol.id" :value="pol.id">
                       {{ formatPolicyOptionLabel(pol) }}
                     </option>

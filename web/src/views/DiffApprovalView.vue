@@ -40,13 +40,19 @@ const viewFormat = ref<'cidr' | 'stanza'>('cidr')
 const sideBySide = ref(true)
 const collapseUnchanged = ref(true)
 
+function formatCustASNs(c: any): string {
+  const list = Array.isArray(c.asns) && c.asns.length > 0 ? c.asns : [{ asn: c.asn }]
+  if (list.length > 1) return `${list.length} ASNs: ${list.map((a: any) => `AS${a.asn}`).join(', ')}`
+  return c.asn_v6 && c.asn_v6 !== c.asn ? `v4 AS${c.asn} / v6 AS${c.asn_v6}` : `AS${c.asn}`
+}
+
 const customerOptions = computed(() => [
   { value: 0, label: `All Customers (${customers.value.length})` },
   ...customers.value.map((c) => ({
     value: c.id,
     label: `${c.customer_code} — ${c.customer_name}`,
-    sublabel: `AS${c.asn}`,
-    keywords: `AS${c.asn} ${c.asn_v6 || ''}`,
+    sublabel: formatCustASNs(c),
+    keywords: `${(c.asns || []).map((a: any) => `AS${a.asn} ${a.asn} ${a.asn_v6 || ''}`).join(' ')} AS${c.asn} ${c.asn_v6 || ''}`,
   })),
 ])
 
@@ -303,7 +309,7 @@ onMounted(loadInitial)
               <th>LSYS</th>
               <th>Prefix-List</th>
               <th>Line Delta</th>
-              <th>Actions</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -328,8 +334,8 @@ onMounted(loadInitial)
                 <span style="color: var(--success)">+{{ t.added_count }}</span> /
                 <span style="color: var(--danger)">-{{ t.removed_count }}</span>
               </td>
-              <td @click.stop>
-                <div style="display: flex; gap: 6px">
+              <td class="col-actions" @click.stop>
+                <div class="table-actions">
                   <button
                     v-if="canWrite"
                     class="btn btn-success btn-sm"
@@ -339,7 +345,12 @@ onMounted(loadInitial)
                     <Check :size="13" />
                     <span>Approve</span>
                   </button>
-                  <button v-if="canWrite" class="btn btn-danger btn-sm" @click="rejectSingleTask(t.id)">
+                  <button
+                    v-if="canWrite"
+                    class="btn btn-danger btn-sm btn-icon-sm"
+                    title="Reject Pending Ticket"
+                    @click="rejectSingleTask(t.id)"
+                  >
                     <X :size="13" />
                   </button>
                 </div>

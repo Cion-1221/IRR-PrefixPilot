@@ -456,4 +456,23 @@ func TestEndToEndAPIWorkflow(t *testing.T) {
 		t.Fatalf("expected AS64603 peer to auto-resolve AS64603-POL with dedicated PL and 192.0.2.0/24, got (%d): %s",
 			p3Resp.Code, p3Resp.Body.String())
 	}
+
+	// 11. Verify IRR policy deletion rules:
+	//     - Bound policy (sharedPolID has 2 peers) cannot be deleted (400).
+	//     - Unbound policy (even when it is a customer's sole policy, e.g. CUST02's policy #2) CAN be deleted (200).
+	delBoundPol := doReq(http.MethodDelete, "/api/v1/irr-policies/"+sharedPolIDStr, loginData.Token, nil)
+	if delBoundPol.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when deleting IRR policy bound to peers, got %d: %s", delBoundPol.Code, delBoundPol.Body.String())
+	}
+	cust2PolsResp := doReq(http.MethodGet, "/api/v1/irr-policies?customer_id=2", loginData.Token, nil)
+	var cust2Pols []struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(cust2PolsResp.Body.Bytes(), &cust2Pols)
+	if len(cust2Pols) == 1 {
+		delSolePol := doReq(http.MethodDelete, "/api/v1/irr-policies/"+strconv.FormatUint(cust2Pols[0].ID, 10), loginData.Token, nil)
+		if delSolePol.Code != http.StatusOK {
+			t.Fatalf("expected deleting customer's sole unbound IRR policy to succeed, got %d: %s", delSolePol.Code, delSolePol.Body.String())
+		}
+	}
 }

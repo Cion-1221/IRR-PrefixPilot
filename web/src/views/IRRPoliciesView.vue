@@ -70,6 +70,16 @@ const fromVer = ref<number>(0)
 const toVer = ref<number>(0)
 const diffResult = ref<any>(null)
 
+function formatNum(val: number | undefined | null): string {
+  return Number(val || 0).toLocaleString('en-US')
+}
+
+function formatCeiling(val: number | undefined | null): string {
+  if (val === 0) return 'Unlimited'
+  const n = Number(val ?? 100000)
+  return n.toLocaleString('en-US')
+}
+
 function getCustomerASNs(c: any): Array<{ asn: number; asn_v6?: number; label?: string }> {
   if (!c) return []
   if (Array.isArray(c.asns) && c.asns.length > 0) {
@@ -102,11 +112,38 @@ function formatCustomerASNSublabel(c: any): string {
   return `AS${c.asn}`
 }
 
+function formatPolicyASNScope(pol: any): string {
+  const bound: number[] = Array.isArray(pol.bound_asns) ? pol.bound_asns : []
+  if (bound.length > 0) {
+    if (bound.length <= 3) return `Bound: ${bound.map((a) => `AS${a}`).join(', ')}`
+    return `Bound: ${bound.slice(0, 3).map((a) => `AS${a}`).join(', ')} +${bound.length - 3}`
+  }
+  const custASNs: any[] = Array.isArray(pol.customer_asns) ? pol.customer_asns : []
+  if (custASNs.length > 1) {
+    if (custASNs.length <= 3) {
+      return `All ASNs: ${custASNs.map((a) => `AS${a.asn}`).join(', ')}`
+    }
+    return `All ${custASNs.length} ASNs (${custASNs.slice(0, 2).map((a) => `AS${a.asn}`).join(', ')} +${custASNs.length - 2})`
+  }
+  if (custASNs[0]) {
+    const a = custASNs[0]
+    return a.asn_v6 && a.asn_v6 !== a.asn ? `AS${a.asn} · v6 AS${a.asn_v6}` : `AS${a.asn}`
+  }
+  return pol.origin_asn ? `AS${pol.origin_asn}` : ''
+}
+
 const currentHistorySnap = computed(() => {
   if (!selectedPolicy.value) return null
   const fresh = policies.value.find((p) => p.id === selectedPolicy.value.id) || selectedPolicy.value
   return getSnap(fresh, historyAF.value)
 })
+
+const sharedPoliciesCount = computed(
+  () => policies.value.filter((p) => !Array.isArray(p.bound_asns) || p.bound_asns.length === 0).length
+)
+const sharedPLCount = computed(() => policies.value.filter((p) => p.shared_prefix_list).length)
+const healthyV4Count = computed(() => policies.value.filter((p) => getSnap(p, 4)?.fetch_status === 'ok').length)
+const healthyV6Count = computed(() => policies.value.filter((p) => getSnap(p, 6)?.fetch_status === 'ok').length)
 
 const customerFilterOptions = computed(() => [
   { value: 0, label: `All Customers (${customers.value.length})` },
@@ -130,14 +167,6 @@ const customerModalOptions = computed(() =>
       .join(' '),
   }))
 )
-
-const policyCountByCustomer = computed(() => {
-  const map = new Map<number, number>()
-  for (const p of policies.value) {
-    map.set(p.customer_id, (map.get(p.customer_id) || 0) + 1)
-  }
-  return map
-})
 
 function matchesSnapFilter(p: any, f: string): boolean {
   if (!f) return true
@@ -289,11 +318,14 @@ function openEditPolicyModal(pol: any) {
   editingPolicyId.value = pol.id
   policyCustomerId.value = pol.customer_id
   autoQueryOnSave.value = true
-  const bound: number[] = Array.isArray(pol.bound_asns) ? pol.bound_asns.map((n: any) => Number(n)).filter((n: number) => n > 0) : []
+  const bound: number[] = Array.isArray(pol.bound_asns)
+    ? pol.bound_asns.map((n: any) => Number(n)).filter((n: number) => n > 0)
+    : []
   asnScopeMode.value = bound.length > 0 ? 'selected' : 'all'
+  const cleanDisplayName = pol.display_name === 'Default Customer IRR Policy' ? '' : pol.display_name || ''
   policyForm.value = {
     policy_code: pol.policy_code || 'DEFAULT',
-    display_name: pol.display_name || '',
+    display_name: cleanDisplayName,
     bound_asns: bound,
     shared_prefix_list: Boolean(pol.shared_prefix_list),
     is_default: Boolean(pol.is_default),
@@ -403,7 +435,7 @@ async function refreshPolicy(pol: any) {
   try {
     const res = await apiRequest<{ outcomes: any[] }>(`/irr-policies/${pol.id}/refresh`, { method: 'POST' })
     const summary = (res.outcomes || [])
-      .map((o) => `IPv${o.AddressFamily}: ${o.PrefixCount} pfxs (${o.Status})`)
+      .map((o) => `IPv${o.AddressFamily}: ${formatNum(o.PrefixCount)} pfxs (${o.Status})`)
       .join(' | ')
     notify(`${pol.customer_code || ''} [${pol.policy_code}] refreshed — ${summary}`, 'success')
     await loadData()
@@ -415,7 +447,7 @@ async function refreshPolicy(pol: any) {
 }
 
 async function deletePolicy(pol: any) {
-  if (!confirm(`Delete IRR policy "${pol.policy_code}" under ${pol.customer_code}?`)) return
+  if (!confirm(`Delete IRR policy "${pol.policy_code}" under ${pol.customer_code} and its historical snapshots?`)) return
   try {
     await apiRequest(`/irr-policies/${pol.id}`, { method: 'DELETE' })
     notify(`IRR policy ${pol.policy_code} deleted.`, 'success')
@@ -491,6 +523,24 @@ onMounted(loadData)
       </button>
     </div>
 
+    <div class="grid-metrics">
+      <div class="card">
+        <div class="metric-title">Configured IRR Policies</div>
+        <div class="metric-value">{{ policies.length }}</div>
+        <div class="metric-sub">Across {{ customers.length }} registered customer accounts</div>
+      </div>
+      <div class="card">
+        <div class="metric-title">Shared / Multi-ASN Policies</div>
+        <div class="metric-value">{{ sharedPoliciesCount }}</div>
+        <div class="metric-sub">{{ sharedPLCount }} using deduplicated Shared Prefix-List</div>
+      </div>
+      <div class="card">
+        <div class="metric-title">Healthy Snapshots</div>
+        <div class="metric-value">{{ healthyV4Count }} v4 / {{ healthyV6Count }} v6</div>
+        <div class="metric-sub">Active verified bgpq4 prefix snapshots</div>
+      </div>
+    </div>
+
     <div class="filter-bar">
       <div class="filter-group">
         <span class="filter-label">Customer:</span>
@@ -498,7 +548,7 @@ onMounted(loadData)
           v-model="filterCustomerId"
           :options="customerFilterOptions"
           size="sm"
-          min-width="260px"
+          min-width="250px"
           search-placeholder="Search customer code, name, ASN..."
         />
       </div>
@@ -528,179 +578,216 @@ onMounted(loadData)
           <thead>
             <tr>
               <th>Customer &amp; Policy</th>
-              <th>IRR Query Target (v4 &amp; v6)</th>
-              <th>Latest IPv4 (`bgpq4 -4`)</th>
-              <th>Latest IPv6 (`bgpq4 -6`)</th>
-              <th>Mask &amp; Safety Guardrails</th>
-              <th>Actions</th>
+              <th>IRR Query Target</th>
+              <th>IPv4 Snapshot</th>
+              <th>IPv6 Snapshot</th>
+              <th>Guardrails</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="!pagedPolicies.length">
               <td colspan="6" class="empty-cell">
-                No customer IRR policies match your filter. Register customers in the
-                <a href="/customers" @click.prevent="router.push('/customers')">Customers</a> directory first, or click
-                <strong>New IRR Policy</strong>.
+                No customer IRR policies match your filter. Click <strong>New IRR Policy</strong> to create one, or register customers in
+                <a href="/customers" @click.prevent="router.push('/customers')">Customers</a> first.
               </td>
             </tr>
             <tr v-for="pol in pagedPolicies" :key="pol.id">
               <td>
-                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-                  <strong class="mono">{{ pol.customer_code }}</strong>
-                  <span class="badge mono" :class="pol.is_default ? 'badge-info' : 'badge-neutral'">
-                    {{ pol.policy_code }}
-                  </span>
-                  <span
-                    v-if="pol.shared_prefix_list"
-                    class="badge badge-success"
-                    title="Multiple Peer ASNs referencing this policy share one PL-C-<SCOPE>-<CUST>-<POLICY> prefix-list on the router"
+                <div class="cell-stack">
+                  <div class="cell-row">
+                    <strong class="mono" style="font-size: 13.5px">{{ pol.customer_code }}</strong>
+                    <span class="badge mono" :class="pol.is_default ? 'badge-info' : 'badge-neutral'">
+                      {{ pol.policy_code }}
+                    </span>
+                    <span
+                      v-if="pol.shared_prefix_list"
+                      class="badge badge-success"
+                      title="Multiple Peer ASNs referencing this policy share one PL-C-<SCOPE>-<CUST>-<POLICY> prefix-list on the router"
+                    >
+                      Shared PL
+                    </span>
+                    <span v-if="!pol.enabled" class="badge badge-neutral">Disabled</span>
+                  </div>
+                  <div
+                    v-if="pol.display_name && pol.display_name !== 'Default Customer IRR Policy'"
+                    style="font-size: 11.5px; color: var(--text-secondary)"
                   >
-                    Shared PL
-                  </span>
-                  <span v-if="!pol.enabled" class="badge badge-neutral">Disabled</span>
-                </div>
-                <div v-if="pol.display_name" style="font-size: 11.5px; color: var(--text-secondary); margin-top: 2px">
-                  {{ pol.display_name }}
-                </div>
-                <div class="mono" style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px">
-                  <template v-if="(pol.bound_asns || []).length > 0">
-                    Bound: {{ pol.bound_asns.map((a: number) => `AS${a}`).join(', ') }}
-                  </template>
-                  <template v-else-if="(pol.customer_asns || []).length > 1">
-                    Shared: All {{ pol.customer_asns.length }} ASNs ({{ pol.customer_asns.map((a: any) => `AS${a.asn}`).join(', ') }})
-                  </template>
-                  <template v-else-if="pol.customer_asns?.[0]">
-                    AS{{ pol.customer_asns[0].asn }}{{ pol.customer_asns[0].asn_v6 && pol.customer_asns[0].asn_v6 !== pol.customer_asns[0].asn ? ` · v6 AS${pol.customer_asns[0].asn_v6}` : '' }}
-                  </template>
+                    {{ pol.display_name }}
+                  </div>
+                  <div class="mono" style="font-size: 11.5px; color: var(--text-muted)">
+                    {{ formatPolicyASNScope(pol) }}
+                  </div>
                 </div>
               </td>
+
               <td class="mono">
-                <template v-if="resolvePolicyTarget(pol, 4) === resolvePolicyTarget(pol, 6)">
-                  <span>{{ resolvePolicyTarget(pol, 4) }}</span>
-                  <span class="badge badge-neutral" style="margin-left: 6px">Shared v4+v6</span>
-                </template>
-                <template v-else>
-                  <div>v4: {{ resolvePolicyTarget(pol, 4) }}</div>
-                  <div style="font-size: 11.5px; color: var(--text-muted)">v6: {{ resolvePolicyTarget(pol, 6) }}</div>
-                </template>
-                <span v-if="pol.aggregate_enabled" class="badge badge-info" style="margin-left: 6px">-A</span>
-                <span
-                  v-if="pol.irr_server"
-                  class="badge badge-info mono"
-                  style="margin-left: 6px"
-                  title="Custom IRRd Server (-h Override)"
-                >
-                  @{{ pol.irr_server }}
-                </span>
-              </td>
-              <td>
-                <template v-if="getSnap(pol, 4)">
-                  <template
-                    v-if="getSnap(pol, 4).latest_version_no === 0 && getSnap(pol, 4).fetch_status === 'empty_blocked'"
-                  >
-                    <span style="color: var(--text-muted)">0 prefixes</span>
-                    <span class="badge badge-neutral" style="margin-left: 6px">no v4 routes</span>
+                <div class="cell-stack">
+                  <template v-if="resolvePolicyTarget(pol, 4) === resolvePolicyTarget(pol, 6)">
+                    <div class="cell-row">
+                      <span style="font-weight: 600">{{ resolvePolicyTarget(pol, 4) }}</span>
+                      <span class="badge badge-neutral">v4+v6</span>
+                      <span v-if="pol.aggregate_enabled" class="badge badge-info" title="bgpq4 -A subnet aggregation">-A</span>
+                      <span
+                        v-if="pol.irr_server"
+                        class="badge badge-info mono"
+                        title="Custom IRRd Server (-h Override)"
+                      >
+                        @{{ pol.irr_server }}
+                      </span>
+                    </div>
                   </template>
                   <template v-else>
-                    <strong>{{ getSnap(pol, 4).prefix_count }}</strong> pfxs (v{{ getSnap(pol, 4).latest_version_no }})
+                    <div class="cell-row">
+                      <span>v4: <strong>{{ resolvePolicyTarget(pol, 4) }}</strong></span>
+                      <span v-if="pol.aggregate_enabled" class="badge badge-info" title="bgpq4 -A subnet aggregation">-A</span>
+                      <span
+                        v-if="pol.irr_server"
+                        class="badge badge-info mono"
+                        title="Custom IRRd Server (-h Override)"
+                      >
+                        @{{ pol.irr_server }}
+                      </span>
+                    </div>
+                    <div style="font-size: 11.5px; color: var(--text-muted)">
+                      v6: {{ resolvePolicyTarget(pol, 6) }}
+                    </div>
+                  </template>
+                </div>
+              </td>
+
+              <td>
+                <div v-if="getSnap(pol, 4)" class="cell-stack">
+                  <div
+                    v-if="getSnap(pol, 4).latest_version_no === 0 && getSnap(pol, 4).fetch_status === 'empty_blocked'"
+                    class="cell-row"
+                  >
+                    <span style="color: var(--text-muted)">0 pfxs</span>
+                    <span class="badge badge-neutral">no v4 routes</span>
+                  </div>
+                  <div v-else class="cell-row" style="white-space: nowrap">
+                    <span>
+                      <strong class="mono">{{ formatNum(getSnap(pol, 4).prefix_count) }}</strong>
+                      pfxs
+                      <span class="mono" style="color: var(--text-muted); font-size: 11.5px">
+                        (v{{ getSnap(pol, 4).latest_version_no }})
+                      </span>
+                    </span>
                     <span
                       class="badge"
-                      style="margin-left: 6px"
                       :class="getSnap(pol, 4).fetch_status === 'ok' ? 'badge-success' : 'badge-warning'"
                     >
                       {{ getSnap(pol, 4).fetch_status }}
                     </span>
-                  </template>
+                  </div>
                   <div
                     v-if="getSnap(pol, 4).last_fetched_at"
-                    class="mono"
-                    style="font-size: 11px; color: var(--text-muted); margin-top: 3px"
+                    class="cell-meta mono"
+                    :title="`Last queried: ${formatDateTime(getSnap(pol, 4).last_fetched_at)}`"
                   >
-                    <Clock :size="11" style="vertical-align: -1px; margin-right: 3px" />
-                    <span>Queried: {{ formatDateTime(getSnap(pol, 4).last_fetched_at) }}</span>
+                    <Clock :size="11" />
+                    <span>{{ formatDateTime(getSnap(pol, 4).last_fetched_at) }}</span>
                   </div>
                   <div
                     v-if="getSnap(pol, 4).error_message && !(getSnap(pol, 4).latest_version_no === 0 && getSnap(pol, 4).fetch_status === 'empty_blocked')"
-                    style="font-size: 11px; color: var(--warning); margin-top: 2px; max-width: 260px"
+                    style="font-size: 11px; color: var(--warning); max-width: 240px"
                     :title="getSnap(pol, 4).error_message"
                   >
                     {{ getSnap(pol, 4).error_message }}
                   </div>
-                </template>
-                <span v-else style="color: var(--text-muted)">Not queried yet</span>
+                </div>
+                <span v-else style="color: var(--text-muted); font-size: 12px">Not queried yet</span>
               </td>
+
               <td>
-                <template v-if="getSnap(pol, 6)">
-                  <template
+                <div v-if="getSnap(pol, 6)" class="cell-stack">
+                  <div
                     v-if="getSnap(pol, 6).latest_version_no === 0 && getSnap(pol, 6).fetch_status === 'empty_blocked'"
+                    class="cell-row"
                   >
-                    <span style="color: var(--text-muted)">0 prefixes</span>
-                    <span class="badge badge-neutral" style="margin-left: 6px">no v6 routes</span>
-                  </template>
-                  <template v-else>
-                    <strong>{{ getSnap(pol, 6).prefix_count }}</strong> pfxs (v{{ getSnap(pol, 6).latest_version_no }})
+                    <span style="color: var(--text-muted)">0 pfxs</span>
+                    <span class="badge badge-neutral">no v6 routes</span>
+                  </div>
+                  <div v-else class="cell-row" style="white-space: nowrap">
+                    <span>
+                      <strong class="mono">{{ formatNum(getSnap(pol, 6).prefix_count) }}</strong>
+                      pfxs
+                      <span class="mono" style="color: var(--text-muted); font-size: 11.5px">
+                        (v{{ getSnap(pol, 6).latest_version_no }})
+                      </span>
+                    </span>
                     <span
                       class="badge"
-                      style="margin-left: 6px"
                       :class="getSnap(pol, 6).fetch_status === 'ok' ? 'badge-success' : 'badge-warning'"
                     >
                       {{ getSnap(pol, 6).fetch_status }}
                     </span>
-                  </template>
+                  </div>
                   <div
                     v-if="getSnap(pol, 6).last_fetched_at"
-                    class="mono"
-                    style="font-size: 11px; color: var(--text-muted); margin-top: 3px"
+                    class="cell-meta mono"
+                    :title="`Last queried: ${formatDateTime(getSnap(pol, 6).last_fetched_at)}`"
                   >
-                    <Clock :size="11" style="vertical-align: -1px; margin-right: 3px" />
-                    <span>Queried: {{ formatDateTime(getSnap(pol, 6).last_fetched_at) }}</span>
+                    <Clock :size="11" />
+                    <span>{{ formatDateTime(getSnap(pol, 6).last_fetched_at) }}</span>
                   </div>
                   <div
                     v-if="getSnap(pol, 6).error_message && !(getSnap(pol, 6).latest_version_no === 0 && getSnap(pol, 6).fetch_status === 'empty_blocked')"
-                    style="font-size: 11px; color: var(--warning); margin-top: 2px; max-width: 260px"
+                    style="font-size: 11px; color: var(--warning); max-width: 240px"
                     :title="getSnap(pol, 6).error_message"
                   >
                     {{ getSnap(pol, 6).error_message }}
                   </div>
-                </template>
-                <span v-else style="color: var(--text-muted)">Not queried yet</span>
-              </td>
-              <td class="mono" style="font-size: 12px">
-                <div>
-                  v4 Max: {{ pol.max_prefixes_v4 === 0 ? 'Unlimited' : pol.max_prefixes_v4 }} &middot; v6 Max:
-                  {{ pol.max_prefixes_v6 === 0 ? 'Unlimited' : pol.max_prefixes_v6 }}
                 </div>
-                <div style="color: var(--text-muted)">
-                  -m: /{{ pol.max_mask_v4 || globalMaxMaskV4 }} &amp; /{{ pol.max_mask_v6 || globalMaxMaskV6 }} &middot; Drop:
-                  {{ pol.drop_guard_pct }}%
+                <span v-else style="color: var(--text-muted); font-size: 12px">Not queried yet</span>
+              </td>
+
+              <td class="mono" style="font-size: 12px; white-space: nowrap">
+                <div class="cell-stack">
+                  <div v-if="pol.max_prefixes_v4 === pol.max_prefixes_v6">
+                    Max: <strong>{{ formatCeiling(pol.max_prefixes_v4) }}</strong>
+                  </div>
+                  <div v-else>
+                    Max: {{ formatCeiling(pol.max_prefixes_v4) }} / {{ formatCeiling(pol.max_prefixes_v6) }}
+                  </div>
+                  <div style="color: var(--text-muted)">
+                    -m /{{ pol.max_mask_v4 || globalMaxMaskV4 }} &middot; /{{ pol.max_mask_v6 || globalMaxMaskV6 }} &middot; Drop
+                    {{ pol.drop_guard_pct }}%
+                  </div>
                 </div>
               </td>
-              <td>
-                <div style="display: flex; gap: 6px; flex-wrap: wrap">
+
+              <td class="col-actions">
+                <div class="table-actions">
                   <button
                     v-if="canWrite"
                     class="btn btn-sm"
                     :disabled="busyPolicyId === pol.id"
+                    title="Query live bgpq4 (-4 & -6) immediately"
                     @click="refreshPolicy(pol)"
                   >
                     <RefreshCw :size="13" />
-                    <span>{{ busyPolicyId === pol.id ? 'Querying...' : 'Query v4+v6' }}</span>
+                    <span>{{ busyPolicyId === pol.id ? 'Querying...' : 'Query' }}</span>
                   </button>
-                  <button class="btn btn-sm" title="IPv4 bgpq4 Revisions" @click="openHistory(pol, 4)">
+                  <button class="btn btn-sm" title="IPv4 bgpq4 Revision History & Diff" @click="openHistory(pol, 4)">
                     <History :size="13" />
-                    <span>v4 Rev</span>
+                    <span>v4</span>
                   </button>
-                  <button class="btn btn-sm" title="IPv6 bgpq4 Revisions" @click="openHistory(pol, 6)">
+                  <button class="btn btn-sm" title="IPv6 bgpq4 Revision History & Diff" @click="openHistory(pol, 6)">
                     <History :size="13" />
-                    <span>v6 Rev</span>
-                  </button>
-                  <button v-if="canWrite" class="btn btn-sm" title="Edit IRR Policy" @click="openEditPolicyModal(pol)">
-                    <Pencil :size="13" />
-                    <span>Edit</span>
+                    <span>v6</span>
                   </button>
                   <button
-                    v-if="canWrite && (policyCountByCustomer.get(pol.customer_id) || 0) > 1"
-                    class="btn btn-danger btn-sm"
+                    v-if="canWrite"
+                    class="btn btn-sm btn-icon-sm"
+                    title="Edit IRR Policy"
+                    @click="openEditPolicyModal(pol)"
+                  >
+                    <Pencil :size="13" />
+                  </button>
+                  <button
+                    v-if="canWrite"
+                    class="btn btn-danger btn-sm btn-icon-sm"
                     title="Delete IRR Policy"
                     @click="deletePolicy(pol)"
                   >
@@ -731,7 +818,7 @@ onMounted(loadData)
             </div>
             <div>
               <h3 class="modal-title">
-                {{ editingPolicyId ? 'Edit Customer IRR Policy' : 'Create Customer IRR (`bgpq4`) Policy' }}
+                {{ editingPolicyId ? 'Edit Customer IRR Policy' : 'Create Customer IRR Policy (bgpq4)' }}
               </h3>
               <p class="modal-subtitle">
                 Supports one shared AS-SET across multiple customer ASNs, dedicated AS-SETs per ASN, or hybrid combinations
@@ -835,11 +922,11 @@ onMounted(loadData)
                 <input v-model="policyForm.shared_prefix_list" type="checkbox" />
                 <span class="choice-card-body">
                   <span class="choice-card-title">
-                    Share Single Router Prefix-List Across Multiple Peer ASNs (`PL-C-&lt;SCOPE&gt;-&lt;CUST&gt;-{{
+                    Share Single Router Prefix-List Across Multiple Peer ASNs (<code>PL-C-&lt;SCOPE&gt;-&lt;CUST&gt;-{{
                       policyForm.policy_code && policyForm.policy_code.toUpperCase() !== 'DEFAULT'
                         ? policyForm.policy_code.toUpperCase()
                         : 'SHARED'
-                    }}`)
+                    }}</code>)
                   </span>
                   <span class="choice-card-sub">
                     Recommended when multiple ASNs of this customer peer on the same router using this AS-SET: pushes one shared prefix-list instead of duplicating 40K–50K prefixes per ASN, while keeping separate <code>peer-as</code>, <code>bgp group</code>, and <code>RP-C-...</code> policies per Peer.
@@ -890,7 +977,7 @@ onMounted(loadData)
 
               <div class="form-row-3">
                 <div class="form-field">
-                  <label><span>Custom IRRd Server (`-h`)</span></label>
+                  <label><span>Custom IRRd Server (-h)</span></label>
                   <input
                     v-model="policyForm.irr_server"
                     class="input mono"
@@ -899,7 +986,7 @@ onMounted(loadData)
                   <span class="field-hint">Blank inherits global IRRd server setting.</span>
                 </div>
                 <div class="form-field">
-                  <label><span>IPv4 Max Mask (`-4 -m`)</span></label>
+                  <label><span>IPv4 Max Mask (-4 -m)</span></label>
                   <input
                     v-model="policyForm.max_mask_v4"
                     type="number"
@@ -911,7 +998,7 @@ onMounted(loadData)
                   <span class="field-hint">Valid range 1–32; blank inherits global default.</span>
                 </div>
                 <div class="form-field">
-                  <label><span>IPv6 Max Mask (`-6 -m`)</span></label>
+                  <label><span>IPv6 Max Mask (-6 -m)</span></label>
                   <input
                     v-model="policyForm.max_mask_v6"
                     type="number"
@@ -927,7 +1014,7 @@ onMounted(loadData)
               <label class="choice-card" :class="{ 'is-checked': policyForm.aggregate_enabled }">
                 <input v-model="policyForm.aggregate_enabled" type="checkbox" />
                 <span class="choice-card-body">
-                  <span class="choice-card-title">Enable Contiguous Subnet Aggregation (`bgpq4 -A`)</span>
+                  <span class="choice-card-title">Enable Contiguous Subnet Aggregation (<code>bgpq4 -A</code>)</span>
                   <span class="choice-card-sub">
                     Coalesces adjacent customer subnets into minimal supernets to reduce router prefix-list TCAM usage.
                   </span>
@@ -938,19 +1025,19 @@ onMounted(loadData)
             <div class="form-section">
               <div class="form-section-head">
                 <span class="form-section-title">3. Safety Guardrails &amp; Immediate Query</span>
-                <span class="form-section-desc">Supports 40K–50K+ large transit AS-SETs (`0` = unlimited ceiling)</span>
+                <span class="form-section-desc">Supports 40K–50K+ large transit AS-SETs (<code>0</code> = unlimited ceiling)</span>
               </div>
 
               <div class="form-row-3">
                 <div class="form-field">
                   <label><span>IPv4 Prefix Ceiling</span></label>
                   <input v-model.number="policyForm.max_prefixes_v4" type="number" min="0" class="input mono" />
-                  <span class="field-hint">Default 100000 (`0` = unlimited ceiling).</span>
+                  <span class="field-hint">Default 100,000 (<code>0</code> = unlimited ceiling).</span>
                 </div>
                 <div class="form-field">
                   <label><span>IPv6 Prefix Ceiling</span></label>
                   <input v-model.number="policyForm.max_prefixes_v6" type="number" min="0" class="input mono" />
-                  <span class="field-hint">Default 100000 (`0` = unlimited ceiling).</span>
+                  <span class="field-hint">Default 100,000 (<code>0</code> = unlimited ceiling).</span>
                 </div>
                 <div class="form-field">
                   <label><span>Sudden Drop Guard (%)</span></label>
@@ -1007,7 +1094,7 @@ onMounted(loadData)
               <label class="choice-card" :class="{ 'is-checked': autoQueryOnSave }">
                 <input v-model="autoQueryOnSave" type="checkbox" />
                 <span class="choice-card-body">
-                  <span class="choice-card-title">Query Live IRR (`bgpq4` v4+v6) Immediately After Saving</span>
+                  <span class="choice-card-title">Query Live IRR (<code>bgpq4</code> v4+v6) Immediately After Saving</span>
                   <span class="choice-card-sub">
                     Automatically runs <code>bgpq4 -4</code> and <code>bgpq4 -6</code> right after saving so prefix snapshots appear immediately.
                   </span>
@@ -1075,7 +1162,7 @@ onMounted(loadData)
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap">
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
                 <Clock :size="14" style="color: var(--accent)" />
-                <strong>Last Queried (`bgpq4 -{{ historyAF }}`):</strong>
+                <strong>Last Queried (<code>bgpq4 -{{ historyAF }}</code>):</strong>
                 <span class="mono">{{ formatDateTime(currentHistorySnap.last_fetched_at) }}</span>
                 <span
                   class="badge"
@@ -1108,7 +1195,7 @@ onMounted(loadData)
                 <span class="filter-label">From:</span>
                 <select v-model.number="fromVer" class="select select-sm" style="width: auto" @change="compareRevisions">
                   <option v-for="r in revisions" :key="r.id" :value="r.version_no">
-                    v{{ r.version_no }} ({{ r.prefix_count }} pfxs &middot; {{ formatDateTime(r.created_at) }})
+                    v{{ r.version_no }} ({{ formatNum(r.prefix_count) }} pfxs &middot; {{ formatDateTime(r.created_at) }})
                   </option>
                 </select>
               </div>
@@ -1116,7 +1203,7 @@ onMounted(loadData)
                 <span class="filter-label">To:</span>
                 <select v-model.number="toVer" class="select select-sm" style="width: auto" @change="compareRevisions">
                   <option v-for="r in revisions" :key="r.id" :value="r.version_no">
-                    v{{ r.version_no }} ({{ r.prefix_count }} pfxs &middot; +{{ r.added_count }}/-{{ r.removed_count }})
+                    v{{ r.version_no }} ({{ formatNum(r.prefix_count) }} pfxs &middot; +{{ r.added_count }}/-{{ r.removed_count }})
                   </option>
                 </select>
               </div>

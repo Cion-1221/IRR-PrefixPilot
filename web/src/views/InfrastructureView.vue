@@ -1042,7 +1042,7 @@ onMounted(loadAll)
               <th>Management Endpoint</th>
               <th>Bound LSYS / VRs</th>
               <th>Health</th>
-              <th>Actions</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -1082,8 +1082,8 @@ onMounted(loadAll)
                 <span v-else-if="r.last_seen_at" class="badge badge-success">Online</span>
                 <span v-else class="badge badge-neutral">Untested</span>
               </td>
-              <td>
-                <div style="display: flex; gap: 6px; flex-wrap: wrap">
+              <td class="col-actions">
+                <div class="table-actions">
                   <button
                     v-if="canWrite"
                     class="btn btn-sm"
@@ -1102,7 +1102,7 @@ onMounted(loadAll)
                     @click="syncMetadata(r.id)"
                   >
                     <ScanSearch :size="13" />
-                    <span>Scan Dict</span>
+                    <span>Scan</span>
                   </button>
                   <button
                     v-if="canWrite"
@@ -1114,11 +1114,20 @@ onMounted(loadAll)
                     <RefreshCw :size="13" />
                     <span>Collect</span>
                   </button>
-                  <button v-if="isAdmin" class="btn btn-sm" @click="openEditRouter(r)">
+                  <button
+                    v-if="isAdmin"
+                    class="btn btn-sm btn-icon-sm"
+                    title="Edit Border Router"
+                    @click="openEditRouter(r)"
+                  >
                     <Pencil :size="13" />
-                    <span>Edit</span>
                   </button>
-                  <button v-if="isAdmin" class="btn btn-danger btn-sm" @click="deleteRouter(r.id)">
+                  <button
+                    v-if="isAdmin"
+                    class="btn btn-danger btn-sm btn-icon-sm"
+                    title="Delete Border Router"
+                    @click="deleteRouter(r.id)"
+                  >
                     <Trash2 :size="13" />
                   </button>
                 </div>
@@ -1146,14 +1155,14 @@ onMounted(loadAll)
               <th>Applicable Routers</th>
               <th>Description</th>
               <th>Status</th>
-              <th v-if="canWrite">Actions</th>
+              <th v-if="canWrite" class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="!pagedLogicalSystems.length">
               <td colspan="6" class="empty-cell">
                 No custom <code>logical-systems</code> match your filter. Click <strong>New Logical-System</strong> or use
-                <strong>Scan Dict</strong> on a Border Router.
+                <strong>Scan</strong> on a Border Router.
               </td>
             </tr>
             <tr v-for="ls in pagedLogicalSystems" :key="ls.id">
@@ -1166,13 +1175,12 @@ onMounted(loadAll)
                   {{ ls.enabled ? 'Enabled' : 'Disabled' }}
                 </span>
               </td>
-              <td v-if="canWrite">
-                <div style="display: flex; gap: 6px">
-                  <button class="btn btn-sm" @click="openEditLS(ls)">
+              <td v-if="canWrite" class="col-actions">
+                <div class="table-actions">
+                  <button class="btn btn-sm btn-icon-sm" title="Edit Logical-System" @click="openEditLS(ls)">
                     <Pencil :size="13" />
-                    <span>Edit</span>
                   </button>
-                  <button class="btn btn-danger btn-sm" @click="removeLS(ls.id)">
+                  <button class="btn btn-danger btn-sm btn-icon-sm" title="Delete Logical-System" @click="removeLS(ls.id)">
                     <Trash2 :size="13" />
                   </button>
                 </div>
@@ -1202,14 +1210,14 @@ onMounted(loadAll)
               <th>Applicable Routers</th>
               <th>Description</th>
               <th>Status</th>
-              <th v-if="canWrite">Actions</th>
+              <th v-if="canWrite" class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="!pagedRoutingInstances.length">
               <td colspan="8" class="empty-cell">
                 No custom <code>routing-instances</code> match your filter. Click <strong>New Routing-Instance</strong> or use
-                <strong>Scan Dict</strong> on a Border Router.
+                <strong>Scan</strong> on a Border Router.
               </td>
             </tr>
             <tr v-for="vr in pagedRoutingInstances" :key="vr.id">
@@ -1224,13 +1232,12 @@ onMounted(loadAll)
                   {{ vr.enabled ? 'Enabled' : 'Disabled' }}
                 </span>
               </td>
-              <td v-if="canWrite">
-                <div style="display: flex; gap: 6px">
-                  <button class="btn btn-sm" @click="openEditVR(vr)">
+              <td v-if="canWrite" class="col-actions">
+                <div class="table-actions">
+                  <button class="btn btn-sm btn-icon-sm" title="Edit Routing-Instance" @click="openEditVR(vr)">
                     <Pencil :size="13" />
-                    <span>Edit</span>
                   </button>
-                  <button class="btn btn-danger btn-sm" @click="removeVR(vr.id)">
+                  <button class="btn btn-danger btn-sm btn-icon-sm" title="Delete Routing-Instance" @click="removeVR(vr.id)">
                     <Trash2 :size="13" />
                   </button>
                 </div>
@@ -1260,7 +1267,7 @@ onMounted(loadAll)
               <th>Applicable Scope</th>
               <th>Description</th>
               <th>Status</th>
-              <th v-if="canWrite">Actions</th>
+              <th v-if="canWrite" class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -1294,13 +1301,12 @@ onMounted(loadAll)
                   {{ c.enabled ? 'Enabled' : 'Disabled' }}
                 </span>
               </td>
-              <td v-if="canWrite">
-                <div style="display: flex; gap: 6px">
-                  <button class="btn btn-sm" @click="openEditComm(c)">
+              <td v-if="canWrite" class="col-actions">
+                <div class="table-actions">
+                  <button class="btn btn-sm btn-icon-sm" title="Edit BGP Community" @click="openEditComm(c)">
                     <Pencil :size="13" />
-                    <span>Edit</span>
                   </button>
-                  <button class="btn btn-danger btn-sm" @click="removeCommunity(c.id)">
+                  <button class="btn btn-danger btn-sm btn-icon-sm" title="Delete BGP Community" @click="removeCommunity(c.id)">
                     <Trash2 :size="13" />
                   </button>
                 </div>
@@ -1330,7 +1336,7 @@ onMounted(loadAll)
               <th>Local-Pref (In / RTBH)</th>
               <th>Mask Bounds</th>
               <th>Preset Communities</th>
-              <th v-if="canWrite">Actions</th>
+              <th v-if="canWrite" class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -1347,7 +1353,7 @@ onMounted(loadAll)
               </td>
               <td class="mono">{{ p.dest_tag || '-' }}</td>
               <td class="mono">{{ p.local_pref_import }} / {{ p.local_pref_rtbh }}</td>
-              <td class="mono">
+              <td class="mono" style="white-space: nowrap">
                 v4: /{{ p.allow_len_v4_min }}-/{{ p.allow_len_v4_max }} &middot; v6: /{{ p.allow_len_v6_min }}-/{{
                   p.allow_len_v6_max
                 }}
@@ -1357,13 +1363,12 @@ onMounted(loadAll)
                   {{ parseJSONArray(p.default_community_ids_json).length }} selected
                 </span>
               </td>
-              <td v-if="canWrite">
-                <div style="display: flex; gap: 6px">
-                  <button class="btn btn-sm" @click="openEditProfile(p)">
+              <td v-if="canWrite" class="col-actions">
+                <div class="table-actions">
+                  <button class="btn btn-sm btn-icon-sm" title="Edit Product Profile" @click="openEditProfile(p)">
                     <Pencil :size="13" />
-                    <span>Edit</span>
                   </button>
-                  <button class="btn btn-danger btn-sm" @click="removeProfile(p.id)">
+                  <button class="btn btn-danger btn-sm btn-icon-sm" title="Delete Product Profile" @click="removeProfile(p.id)">
                     <Trash2 :size="13" />
                   </button>
                 </div>
@@ -1574,7 +1579,7 @@ onMounted(loadAll)
                 <label class="choice-card" :class="{ 'is-checked': routerForm.commit_sync }">
                   <input v-model="routerForm.commit_sync" type="checkbox" />
                   <span class="choice-card-body">
-                    <span class="choice-card-title">Dual-RE `commit synchronize`</span>
+                    <span class="choice-card-title">Dual-RE <code>commit synchronize</code></span>
                     <span class="choice-card-sub">Synchronize candidate commit across both Routing Engines.</span>
                   </span>
                 </label>

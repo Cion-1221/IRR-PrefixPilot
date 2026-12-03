@@ -819,14 +819,7 @@ func (r *Repository) DeleteIRRPolicy(ctx context.Context, id uint64) error {
 		return err
 	}
 	if peerRefs > 0 {
-		return errors.New("cannot delete IRR policy while BGP peer templates are bound to it")
-	}
-	var totalPolicies int64
-	if err := r.db.WithContext(ctx).Model(&model.IRRPolicy{}).Where("customer_id = ?", pol.CustomerID).Count(&totalPolicies).Error; err != nil {
-		return err
-	}
-	if totalPolicies <= 1 {
-		return errors.New("cannot delete the customer's only remaining IRR policy")
+		return fmt.Errorf("cannot delete IRR policy while %d BGP peer template(s) are bound to it", peerRefs)
 	}
 
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -835,13 +828,18 @@ func (r *Repository) DeleteIRRPolicy(ctx context.Context, id uint64) error {
 		if err := tx.Delete(&model.IRRPolicy{}, id).Error; err != nil {
 			return err
 		}
-		if pol.IsDefault {
-			var nextDefault model.IRRPolicy
-			if err := tx.Where("customer_id = ?", pol.CustomerID).Order("id ASC").First(&nextDefault).Error; err == nil {
+		var nextDefault model.IRRPolicy
+		if err := tx.Where("customer_id = ?", pol.CustomerID).Order("is_default DESC, id ASC").First(&nextDefault).Error; err == nil {
+			if !nextDefault.IsDefault {
 				nextDefault.IsDefault = true
 				_ = tx.Save(&nextDefault).Error
-				_ = syncPolicyToCustomerSummaryTx(tx, &nextDefault)
 			}
+			_ = syncPolicyToCustomerSummaryTx(tx, &nextDefault)
+		} else {
+			_ = tx.Model(&model.Customer{}).Where("id = ?", pol.CustomerID).Updates(map[string]any{
+				"as_set_v4": "",
+				"as_set_v6": "",
+			}).Error
 		}
 		return nil
 	})
@@ -1628,6 +1626,36 @@ func (r *Repository) CreateUser(ctx context.Context, u *model.User) error {
 
 func (r *Repository) UpdateUser(ctx context.Context, u *model.User) error {
 	return r.db.WithContext(ctx).Save(u).Error
+}
+
+func (r *Repository) CountEnabledAdmins(ctx context.Context, excludeUserID uint64) (int64, error) {
+	var cnt int64
+	q := r.db.WithContext(ctx).Model(&model.User{}).Where("role = ? AND enabled = ?", model.RoleAdmin, true)
+	if excludeUserID > 0 {
+		q = q.Where("id <> ?", excludeUserID)
+	}
+	err := q.Count(&cnt).Error
+	return cnt, err
+}
+
+func (r *Repository) DeleteUser(ctx context.Context, id uint64, operatorUserID uint64) error {
+	if id == operatorUserID {
+		return errors.New("cannot delete your own currently signed-in account")
+	}
+	u, err := r.GetUserByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if u.Role == model.RoleAdmin && u.Enabled {
+		remainingAdmins, cErr := r.CountEnabledAdmins(ctx, id)
+		if cErr != nil {
+			return cErr
+		}
+		if remainingAdmins == 0 {
+			return errors.New("cannot delete the last enabled administrator account")
+		}
+	}
+	return r.db.WithContext(ctx).Delete(&model.User{}, id).Error
 }
 
 func (r *Repository) CreateAuditLog(ctx context.Context, entry *model.AuditLog) error {

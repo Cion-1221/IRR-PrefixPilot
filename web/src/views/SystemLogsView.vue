@@ -10,12 +10,14 @@ import {
   ChevronRight,
   ClipboardList,
   FileText,
+  Pencil,
   Plus,
   RefreshCw,
   Save,
   Search,
   Shield,
   Sliders,
+  Trash2,
   Wifi,
   X,
 } from 'lucide-vue-next'
@@ -28,7 +30,7 @@ import { useToast } from '../composables/useToast'
 
 const route = useRoute()
 const router = useRouter()
-const { isAdmin } = useAuth()
+const { currentUser, isAdmin } = useAuth()
 const { formatDateTime, setSystemTimezone } = useTimezone()
 const { notify } = useToast()
 
@@ -72,7 +74,7 @@ const auditRoleFilter = ref('')
 const auditPage = ref(1)
 const auditPageSize = ref(20)
 
-// RBAC Users state (Search + Role/Status filter + Pagination)
+// RBAC Users state (Search + Role/Status filter + Pagination + Create/Edit/Delete)
 const users = ref<any[]>([])
 const userSearch = ref('')
 const userRoleFilter = ref('')
@@ -80,7 +82,8 @@ const userStatusFilter = ref('')
 const userPage = ref(1)
 const userPageSize = ref(20)
 const showUserModal = ref(false)
-const userForm = ref({ username: '', password: '', role: 'operator' })
+const editingUser = ref<any | null>(null)
+const userForm = ref({ username: '', password: '', role: 'operator', enabled: true })
 
 const pageMeta = computed(() => {
   switch (activeTab.value) {
@@ -167,11 +170,16 @@ const pagedPipelineRuns = computed(() => slicePage(filteredPipelineRuns.value, r
 
 const customerLogOptions = computed(() => [
   { value: '', label: `All Customers (${customers.value.length})` },
-  ...customers.value.map((c) => ({
-    value: c.customer_code,
-    label: `${c.customer_code} — ${c.customer_name}`,
-    sublabel: `AS${c.asn}`,
-  })),
+  ...customers.value.map((c) => {
+    const list = Array.isArray(c.asns) && c.asns.length > 0 ? c.asns : [{ asn: c.asn }]
+    const sub = list.length > 1 ? `${list.length} ASNs: ${list.map((a: any) => `AS${a.asn}`).join(', ')}` : `AS${c.asn}`
+    return {
+      value: c.customer_code,
+      label: `${c.customer_code} — ${c.customer_name}`,
+      sublabel: sub,
+      keywords: list.map((a: any) => `AS${a.asn} ${a.asn}`).join(' '),
+    }
+  }),
 ])
 
 const filteredLogs = computed(() => {
@@ -183,6 +191,24 @@ const filteredLogs = computed(() => {
   })
 })
 const pagedLogs = computed(() => slicePage(filteredLogs.value, logPage.value, logPageSize.value))
+
+function extractLogContextPairs(entry: Record<string, any>): Array<{ key: string; val: string }> {
+  const omit = new Set(['time', 'level', 'msg'])
+  const priorityOrder = ['trace_id', 'cust', 'policy', 'router', 'lsys', 'vr', 'pl_name', 'af', 'target', 'status', 'duration_ms', 'detail', 'error', 'summary']
+  const out: Array<{ key: string; val: string }> = []
+  const used = new Set<string>()
+  for (const k of priorityOrder) {
+    if (entry[k] !== undefined && entry[k] !== null && entry[k] !== '') {
+      out.push({ key: k, val: String(entry[k]) })
+      used.add(k)
+    }
+  }
+  for (const [k, v] of Object.entries(entry || {})) {
+    if (omit.has(k) || used.has(k) || v === undefined || v === null || v === '') continue
+    out.push({ key: k, val: typeof v === 'object' ? JSON.stringify(v) : String(v) })
+  }
+  return out
+}
 
 const filteredAuditLogs = computed(() => {
   const kw = auditSearch.value.trim().toLowerCase()
@@ -389,12 +415,58 @@ async function loadUsers() {
   users.value = (await apiRequest<any[]>('/users')) || []
 }
 
-async function createUser() {
+function openCreateUserModal() {
+  editingUser.value = null
+  userForm.value = { username: '', password: '', role: 'operator', enabled: true }
+  showUserModal.value = true
+}
+
+function openEditUserModal(u: any) {
+  editingUser.value = u
+  userForm.value = {
+    username: u.username,
+    password: '',
+    role: u.role || 'operator',
+    enabled: Boolean(u.enabled),
+  }
+  showUserModal.value = true
+}
+
+async function saveUser() {
   try {
-    await apiRequest('/users', { method: 'POST', body: JSON.stringify(userForm.value) })
-    notify('User account created.', 'success')
+    if (editingUser.value) {
+      await apiRequest(`/users/${editingUser.value.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          role: userForm.value.role,
+          password: userForm.value.password,
+          enabled: userForm.value.enabled,
+        }),
+      })
+      notify(`User "${editingUser.value.username}" updated.`, 'success')
+    } else {
+      await apiRequest('/users', {
+        method: 'POST',
+        body: JSON.stringify(userForm.value),
+      })
+      notify(`User account "${userForm.value.username}" created.`, 'success')
+    }
     showUserModal.value = false
-    userForm.value = { username: '', password: '', role: 'operator' }
+    await loadUsers()
+  } catch (err: any) {
+    notify(err.message, 'error')
+  }
+}
+
+async function deleteUserAccount(u: any) {
+  if (u.id === currentUser.value?.id) {
+    notify('Cannot delete your own currently signed-in account.', 'error')
+    return
+  }
+  if (!confirm(`Delete RBAC user account "${u.username}" (${u.role})?`)) return
+  try {
+    await apiRequest(`/users/${u.id}`, { method: 'DELETE' })
+    notify(`User "${u.username}" deleted.`, 'success')
     await loadUsers()
   } catch (err: any) {
     notify(err.message, 'error')
@@ -444,7 +516,7 @@ onMounted(() => {
           v-else-if="activeTab === 'users' && isAdmin"
           type="button"
           class="btn btn-primary"
-          @click="showUserModal = true"
+          @click="openCreateUserModal"
         >
           <Plus :size="15" />
           <span>New User Account</span>
@@ -541,14 +613,14 @@ onMounted(() => {
 
           <div class="form-section">
             <div class="form-section-head">
-              <span class="form-section-title">2. Global IRRd Server &amp; Dual-Tier `bgpq4` Concurrency</span>
+              <span class="form-section-title">2. Global IRRd Server &amp; Dual-Tier bgpq4 Concurrency</span>
               <span class="form-section-desc">Independent per-host semaphores for Public vs Self-Hosted IRRd at 1,000–2,000 AS-SET scale</span>
             </div>
 
             <div class="form-row-3">
               <div class="form-field">
                 <label>
-                  <span>IRRd Server (`bgpq4 -h`)</span>
+                  <span>IRRd Server (bgpq4 -h)</span>
                   <button
                     type="button"
                     class="label-link"
@@ -564,11 +636,11 @@ onMounted(() => {
                   class="input mono"
                   placeholder="Blank = rr.ntt.net:43 (or e.g. 10.20.1.50:43)"
                 />
-                <span class="field-hint">Global IRRd host[:port] used unless overridden per customer.</span>
+                <span class="field-hint">Global IRRd host[:port] used unless overridden per IRR policy.</span>
               </div>
 
               <div class="form-field">
-                <label><span>Default IPv4 Max Mask (`-4 -m`)</span></label>
+                <label><span>Default IPv4 Max Mask (-4 -m)</span></label>
                 <input
                   v-model="settingsMap.irr_max_mask_v4"
                   type="number"
@@ -577,11 +649,11 @@ onMounted(() => {
                   class="input mono"
                   placeholder="24"
                 />
-                <span class="field-hint">Valid range 1–32 (standard `/24`).</span>
+                <span class="field-hint">Valid range 1–32 (standard <code>/24</code>).</span>
               </div>
 
               <div class="form-field">
-                <label><span>Default IPv6 Max Mask (`-6 -m`)</span></label>
+                <label><span>Default IPv6 Max Mask (-6 -m)</span></label>
                 <input
                   v-model="settingsMap.irr_max_mask_v6"
                   type="number"
@@ -590,7 +662,7 @@ onMounted(() => {
                   class="input mono"
                   placeholder="48"
                 />
-                <span class="field-hint">Valid range 1–128 (standard `/48`).</span>
+                <span class="field-hint">Valid range 1–128 (standard <code>/48</code>).</span>
               </div>
             </div>
 
@@ -605,7 +677,7 @@ onMounted(() => {
                   class="input mono"
                 />
                 <span class="field-hint">
-                  Per public registry (`rr.ntt.net`, `whois.radb.net`); recommended <strong>4–8</strong> to avoid TCP rate-limits.
+                  Per public registry (<code>rr.ntt.net</code>, <code>whois.radb.net</code>); recommended <strong>4–8</strong> to avoid TCP rate-limits.
                 </span>
               </div>
               <div class="form-field">
@@ -618,21 +690,21 @@ onMounted(() => {
                   class="input mono"
                 />
                 <span class="field-hint">
-                  Per internal IRRd (`10.x.x.x` or custom host); recommended <strong>16–64</strong> for 1K–2K AS-SETs.
+                  Per internal IRRd (<code>10.x.x.x</code> or custom host); recommended <strong>16–64</strong> for 1K–2K AS-SETs.
                 </span>
               </div>
             </div>
 
             <div class="form-row-2">
               <div class="form-field">
-                <label><span>`bgpq4` Command Timeout (Sec)</span></label>
+                <label><span>bgpq4 Command Timeout (Sec)</span></label>
                 <input v-model="settingsMap.irr_cmd_timeout_sec" type="number" min="5" class="input mono" />
                 <span class="field-hint">Recommended <strong>60–90s</strong> when resolving 40K–50K prefix AS-SETs.</span>
               </div>
               <div class="form-field">
-                <label><span>Retained `bgpq4` Revisions (`N`)</span></label>
+                <label><span>Retained bgpq4 Revisions (N)</span></label>
                 <input v-model="settingsMap.irr_keep_revisions" type="number" min="1" class="input mono" />
-                <span class="field-hint">Change-only SHA-256 revisions archived per customer &amp; address family.</span>
+                <span class="field-hint">Change-only SHA-256 revisions archived per IRR policy &amp; address family.</span>
               </div>
             </div>
           </div>
@@ -657,7 +729,7 @@ onMounted(() => {
                 <input v-model="settingsMap.router_max_lines_per_commit" type="number" class="input mono" />
               </div>
               <div class="form-field">
-                <label><span>Retained Router Revisions (`M`)</span></label>
+                <label><span>Retained Router Revisions (M)</span></label>
                 <input v-model="settingsMap.router_keep_revisions" type="number" class="input mono" />
               </div>
             </div>
@@ -699,7 +771,7 @@ onMounted(() => {
               <strong>Scheduled Cron &amp; Manual Pipeline Execution History</strong>
             </div>
             <p>
-              Persistent execution audit of every scheduled Cron tick and manual pipeline run — verifies whether overnight scheduled tasks ran and how many customer IRR snapshots changed vs stayed identical
+              Persistent execution audit of every scheduled Cron tick and manual pipeline run — verifies whether overnight scheduled tasks ran and how many IRR policy snapshots changed vs stayed identical
             </p>
           </div>
 
@@ -733,7 +805,7 @@ onMounted(() => {
                 <th>Started At</th>
                 <th>Duration</th>
                 <th>IRR Queries</th>
-                <th>IRR Snapshots (`vN` vs Unchanged)</th>
+                <th>IRR Snapshots</th>
                 <th>Peers</th>
                 <th>Status</th>
               </tr>
@@ -757,14 +829,14 @@ onMounted(() => {
                 <td class="mono" style="font-size: 12px; white-space: nowrap">
                   {{ formatDateTime(r.started_at) }}
                 </td>
-                <td class="mono">{{ formatDuration(r.duration_ms) }}</td>
-                <td class="mono" style="font-size: 12px">
+                <td class="mono" style="white-space: nowrap">{{ formatDuration(r.duration_ms) }}</td>
+                <td class="mono" style="font-size: 12px; white-space: nowrap">
                   <span>{{ r.customers_total }} custs</span>
                   <span style="color: var(--text-muted)">
                     ({{ r.unique_queries }}/{{ r.jobs_total }} bgpq4)
                   </span>
                 </td>
-                <td class="mono" style="font-size: 12px">
+                <td class="mono" style="font-size: 12px; white-space: nowrap">
                   <span style="color: var(--success)">+{{ r.snapshots_changed }} new vN</span>
                   &middot;
                   <span style="color: var(--text-secondary)">{{ r.snapshots_unchanged }} unchanged</span>
@@ -773,7 +845,7 @@ onMounted(() => {
                     <span style="color: var(--warning)">{{ r.snapshots_blocked }} blocked</span>
                   </template>
                 </td>
-                <td class="mono" style="font-size: 12px">
+                <td class="mono" style="font-size: 12px; white-space: nowrap">
                   {{ r.peers_in_sync }} sync / {{ r.peers_auto_applied }} auto / {{ r.peers_pending }} pend
                 </td>
                 <td>
@@ -805,7 +877,7 @@ onMounted(() => {
       </div>
     </template>
 
-    <!-- TAB 2: ROTATING LOGS (SEARCHABLE CUSTOMER DROPDOWN + LEVEL + PAGINATION) -->
+    <!-- TAB 2: ROTATING LOGS (STRUCTURED ATTRIBUTE CHIPS + SEARCH + PAGINATION) -->
     <div v-if="activeTab === 'logs'" class="card">
       <div class="filter-bar" style="margin-bottom: 14px; background: var(--bg-subtle)">
         <div class="tabs">
@@ -858,7 +930,7 @@ onMounted(() => {
               <th>Timestamp</th>
               <th>Level</th>
               <th>Message / Event</th>
-              <th>Context Attributes</th>
+              <th>Structured Context</th>
             </tr>
           </thead>
           <tbody>
@@ -875,9 +947,14 @@ onMounted(() => {
                   {{ e.level }}
                 </span>
               </td>
-              <td class="mono"><strong>{{ e.msg }}</strong></td>
-              <td class="mono" style="font-size: 11.5px; color: var(--text-secondary)">
-                {{ JSON.stringify(e) }}
+              <td class="mono" style="white-space: nowrap"><strong>{{ e.msg }}</strong></td>
+              <td>
+                <div class="kv-chips mono">
+                  <span v-for="pair in extractLogContextPairs(e)" :key="pair.key" class="kv-chip">
+                    <span class="kv-chip-key">{{ pair.key }}=</span>
+                    <span>{{ pair.val }}</span>
+                  </span>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -952,7 +1029,7 @@ onMounted(() => {
       />
     </div>
 
-    <!-- TAB 4: RBAC USERS (SEARCH + FILTERS + PAGINATION) -->
+    <!-- TAB 4: RBAC USERS (SEARCH + FILTERS + EDIT/DELETE + PAGINATION) -->
     <div v-if="activeTab === 'users' && isAdmin" class="card">
       <div class="filter-bar" style="margin-bottom: 14px; background: var(--bg-subtle)">
         <div class="search-input-wrap" style="flex: 1; max-width: 280px">
@@ -985,16 +1062,29 @@ onMounted(() => {
               <th>Role</th>
               <th>Status</th>
               <th>Last Login</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="!pagedUsers.length">
-              <td colspan="5" class="empty-cell">No RBAC accounts match your filter.</td>
+              <td colspan="6" class="empty-cell">No RBAC accounts match your filter.</td>
             </tr>
             <tr v-for="u in pagedUsers" :key="u.id">
               <td class="mono">#{{ u.id }}</td>
-              <td><strong>{{ u.username }}</strong></td>
-              <td><span class="badge badge-info">{{ u.role }}</span></td>
+              <td>
+                <div class="cell-row">
+                  <strong>{{ u.username }}</strong>
+                  <span v-if="u.id === currentUser?.id" class="badge badge-neutral">You</span>
+                </div>
+              </td>
+              <td>
+                <span
+                  class="badge"
+                  :class="u.role === 'admin' ? 'badge-info' : u.role === 'operator' ? 'badge-success' : 'badge-neutral'"
+                >
+                  {{ u.role }}
+                </span>
+              </td>
               <td>
                 <span class="badge" :class="u.enabled ? 'badge-success' : 'badge-neutral'">
                   {{ u.enabled ? 'Enabled' : 'Disabled' }}
@@ -1002,6 +1092,25 @@ onMounted(() => {
               </td>
               <td class="mono" style="font-size: 12px; color: var(--text-muted); white-space: nowrap">
                 {{ u.last_login_at ? formatDateTime(u.last_login_at) : 'Never' }}
+              </td>
+              <td class="col-actions">
+                <div class="table-actions">
+                  <button
+                    class="btn btn-sm btn-icon-sm"
+                    title="Edit Role, Password, or Status"
+                    @click="openEditUserModal(u)"
+                  >
+                    <Pencil :size="13" />
+                  </button>
+                  <button
+                    class="btn btn-danger btn-sm btn-icon-sm"
+                    :disabled="u.id === currentUser?.id"
+                    :title="u.id === currentUser?.id ? 'Cannot delete your own active session' : 'Delete User Account'"
+                    @click="deleteUserAccount(u)"
+                  >
+                    <Trash2 :size="13" />
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -1016,7 +1125,7 @@ onMounted(() => {
       />
     </div>
 
-    <!-- MODAL: CREATE RBAC USER -->
+    <!-- MODAL: CREATE / EDIT RBAC USER -->
     <div v-if="showUserModal" class="modal-backdrop" @click.self="showUserModal = false">
       <div class="modal-panel modal-sm">
         <div class="modal-header">
@@ -1025,39 +1134,79 @@ onMounted(() => {
               <Shield :size="18" />
             </div>
             <div>
-              <h3 class="modal-title">Create RBAC User Account</h3>
-              <p class="modal-subtitle">Provision operator or read-only viewer access</p>
+              <h3 class="modal-title">
+                {{ editingUser ? `Edit RBAC Account — ${editingUser.username}` : 'Create RBAC User Account' }}
+              </h3>
+              <p class="modal-subtitle">
+                {{ editingUser ? 'Update role assignment, reset password, or toggle account access' : 'Provision operator or read-only viewer access' }}
+              </p>
             </div>
           </div>
           <button type="button" class="btn btn-icon" title="Close" @click="showUserModal = false">
             <X :size="15" />
           </button>
         </div>
-        <form @submit.prevent="createUser">
+        <form @submit.prevent="saveUser">
           <div class="modal-body">
             <div class="form-section">
-              <div class="form-field">
+              <div v-if="!editingUser" class="form-field">
                 <label><span>Username <span class="req">*</span></span></label>
                 <input v-model="userForm.username" class="input" autocomplete="off" required />
               </div>
+
               <div class="form-field">
-                <label><span>Initial Password <span class="req">*</span></span></label>
-                <input v-model="userForm.password" type="password" minlength="8" class="input" required />
-                <span class="field-hint">Minimum 8 characters required.</span>
+                <label>
+                  <span>
+                    {{ editingUser ? 'Reset Password (Optional)' : 'Initial Password' }}
+                    <span v-if="!editingUser" class="req">*</span>
+                  </span>
+                </label>
+                <input
+                  v-model="userForm.password"
+                  type="password"
+                  minlength="8"
+                  class="input"
+                  :required="!editingUser"
+                  :placeholder="editingUser ? 'Leave blank to keep existing password' : 'Minimum 8 characters'"
+                />
+                <span class="field-hint">Minimum 8 characters required when setting a password.</span>
               </div>
+
               <div class="form-field">
                 <label><span>Assigned Role</span></label>
-                <select v-model="userForm.role" class="select">
+                <select
+                  v-model="userForm.role"
+                  class="select"
+                  :disabled="Boolean(editingUser && editingUser.id === currentUser?.id)"
+                >
                   <option value="admin">admin — Full Infrastructure &amp; System Control</option>
                   <option value="operator">operator — Customers, IRR, Peers &amp; Approvals</option>
                   <option value="viewer">viewer — Read-Only Diff &amp; History Access</option>
                 </select>
               </div>
+
+              <label
+                class="choice-card"
+                :class="{ 'is-checked': userForm.enabled }"
+                :style="editingUser && editingUser.id === currentUser?.id ? 'opacity: 0.65; pointer-events: none' : ''"
+              >
+                <input
+                  v-model="userForm.enabled"
+                  type="checkbox"
+                  :disabled="Boolean(editingUser && editingUser.id === currentUser?.id)"
+                />
+                <span class="choice-card-body">
+                  <span class="choice-card-title">Account Enabled</span>
+                  <span class="choice-card-sub">Allow this account to sign in and access API endpoints.</span>
+                </span>
+              </label>
             </div>
           </div>
           <div class="modal-footer">
             <button type="button" class="btn" @click="showUserModal = false">Cancel</button>
-            <button type="submit" class="btn btn-primary">Create User</button>
+            <button type="submit" class="btn btn-primary">
+              {{ editingUser ? 'Save Account Changes' : 'Create User' }}
+            </button>
           </div>
         </form>
       </div>

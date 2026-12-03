@@ -162,6 +162,7 @@ func NewServer(cfg *config.Config, svc *service.Service, cipher *crypto.Cipher, 
 			adminOnly.GET("/users", s.handleListUsers)
 			adminOnly.POST("/users", s.handleCreateUser)
 			adminOnly.PUT("/users/:id", s.handleUpdateUser)
+			adminOnly.DELETE("/users/:id", s.handleDeleteUser)
 		}
 	}
 
@@ -343,11 +344,26 @@ func (s *Server) handleUpdateUser(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	claims := GetClaims(c)
 	if req.Role == model.RoleAdmin || req.Role == model.RoleOperator || req.Role == model.RoleViewer {
+		if u.ID == claims.UserID && req.Role != model.RoleAdmin {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "cannot downgrade your own administrator role"})
+			return
+		}
 		u.Role = req.Role
 	}
 	if req.Enabled != nil {
+		if u.ID == claims.UserID && !*req.Enabled {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "cannot disable your own currently signed-in account"})
+			return
+		}
 		u.Enabled = *req.Enabled
+	}
+	if u.Role != model.RoleAdmin || !u.Enabled {
+		if remainingAdmins, cErr := s.svc.Repo().CountEnabledAdmins(c.Request.Context(), u.ID); cErr == nil && remainingAdmins == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "at least one enabled administrator account must remain"})
+			return
+		}
 	}
 	if strings.TrimSpace(req.Password) != "" {
 		if len(req.Password) < 8 {
@@ -366,6 +382,19 @@ func (s *Server) handleUpdateUser(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, u)
+}
+
+func (s *Server) handleDeleteUser(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	claims := GetClaims(c)
+	if err := s.svc.Repo().DeleteUser(c.Request.Context(), id, claims.UserID); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "user deleted"})
 }
 
 // --- Dashboard ---
