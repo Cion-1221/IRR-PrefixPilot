@@ -446,4 +446,4 @@ rm -f irr-prefixpilot-web-dist.tar.gz
 
 Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE).
 
-Copyright (c) 2026 Alan `<alan.xiao@cionsiu.com>`. All rights reserved.
+Copyright (c) 2026 [Alan](mailto:alan.xiao@cionsiu.com). All rights reserved.
