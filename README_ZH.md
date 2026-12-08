@@ -4,7 +4,7 @@
 [![Build and Release](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/release.yml/badge.svg)](https://github.com/Cion-1221/IRR-PrefixPilot/actions/workflows/release.yml)
 ![Platform](https://img.shields.io/badge/OS-Debian%2013%2B%20%7C%20Ubuntu%2024.04%2B-A81D33?logo=debian)
 ![Database](https://img.shields.io/badge/DB-PostgreSQL%20%7C%20MySQL%20%7C%20MariaDB-336791)
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](./LICENSE)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**
 
@@ -444,6 +444,6 @@ rm -f irr-prefixpilot-web-dist.tar.gz
 
 ## 开源许可
 
-本项目采用 [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE) 开源许可协议发布。
+本项目采用 [GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)](./LICENSE) 开源许可协议（仅限 v3.0 版本）发布。
 
 Copyright (c) 2026 [Alan](mailto:alan.xiao@cionsiu.com). All rights reserved.

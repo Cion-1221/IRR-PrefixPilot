@@ -1,6 +1,8 @@
 <!-- // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com> -->
+<!-- // SPDX-License-Identifier: AGPL-3.0-only -->
 <script setup lang="ts">
 // Copyright (c) 2026 Alan <alan.xiao@cionsiu.com>
+// SPDX-License-Identifier: AGPL-3.0-only
 
 import { Monitor, Moon, Sun } from 'lucide-vue-next'
 import { useTheme, type ThemeMode } from '../composables/useTheme'
